@@ -473,6 +473,11 @@ export interface AiMealIdeaItem {
   name: string;
   amount: string;
   matched_food_id: number | null;
+  matched_food_name?: string | null;
+  recommended_quantity?: number | null;
+  unit_type?: UnitType | null;
+  portion_id?: number | null;
+  unit_label?: string | null;
 }
 
 export interface AiMealIdea {

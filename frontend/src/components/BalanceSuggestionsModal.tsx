@@ -1,7 +1,9 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertCircle,
+  ChefHat,
   Check,
   Loader2,
   Plus,
@@ -11,16 +13,20 @@ import {
 } from 'lucide-react';
 import {
   ApiError,
+  createFood,
   createFoodLog,
+  createRecipe,
   fetchAiMealSuggestions,
   fetchDailySuggestions,
 } from '../api/client';
 import type {
   AiMealIdea,
+  AiMealIdeaItem,
   DailySuggestionsOut,
   FoodSuggestionItem,
   MealSlot,
   SuggestionFocus,
+  UnitType,
 } from '../api/types';
 import { useAuth } from '../context/AuthContext';
 import { sourceBadgeMeta } from '../utils/units';
@@ -34,6 +40,12 @@ export interface BalanceSuggestionsModalProps {
 }
 
 type ModalMode = 'picks' | 'ai';
+
+type MatchedAiMealIdeaItem = AiMealIdeaItem & {
+  matched_food_id: number;
+  recommended_quantity: number;
+  unit_type: UnitType;
+};
 
 const FOCUS_OPTIONS: Array<{ value: SuggestionFocus; label: string }> = [
   { value: 'auto', label: 'Auto' },
@@ -58,6 +70,19 @@ function getErrorMessage(err: unknown, fallback: string): string {
   if (err instanceof ApiError) return err.detail;
   if (err instanceof Error) return err.message;
   return fallback;
+}
+
+function isMatchedAiItem(ing: AiMealIdeaItem): ing is MatchedAiMealIdeaItem {
+  return (
+    ing.matched_food_id !== null &&
+    ing.recommended_quantity != null &&
+    ing.recommended_quantity > 0 &&
+    ing.unit_type != null
+  );
+}
+
+function mealSlotCategory(slot: MealSlot): string {
+  return MEAL_OPTIONS.find((opt) => opt.value === slot)?.label ?? 'Dinner';
 }
 
 function reasonPillClass(reason: string): string {
@@ -110,6 +135,20 @@ export function BalanceSuggestionsModal({
   const [aiError, setAiError] = useState<string | null>(null);
   const [aiIdeas, setAiIdeas] = useState<AiMealIdea[] | null>(null);
 
+  const [busyAiKey, setBusyAiKey] = useState<string | null>(null);
+  const [loggedAiItems, setLoggedAiItems] = useState<Record<string, boolean>>({});
+  const [allLoggedIdeas, setAllLoggedIdeas] = useState<Record<number, boolean>>({});
+  const [quickLoggedIdeas, setQuickLoggedIdeas] = useState<Record<number, boolean>>({});
+  const [savedRecipeIds, setSavedRecipeIds] = useState<Record<number, number>>({});
+
+  const resetAiActionState = () => {
+    setBusyAiKey(null);
+    setLoggedAiItems({});
+    setAllLoggedIdeas({});
+    setQuickLoggedIdeas({});
+    setSavedRecipeIds({});
+  };
+
   useEffect(() => {
     if (!isOpen) return;
     setMealSlot(defaultMealSlot);
@@ -118,6 +157,7 @@ export function BalanceSuggestionsModal({
     setLoggedIds({});
     setLogError(null);
     setAiError(null);
+    resetAiActionState();
   }, [isOpen, defaultMealSlot]);
 
   useEffect(() => {
@@ -142,20 +182,20 @@ export function BalanceSuggestionsModal({
   const geminiEnabled = Boolean(data?.gemini_enabled ?? config?.gemini_enabled);
   const isNetCarbs = data?.carb_mode === 'net';
 
-  const suggestionById = useMemo(() => {
-    const map = new Map<number, FoodSuggestionItem>();
-    for (const item of data?.suggestions ?? []) {
-      map.set(item.food_id, item);
-    }
-    return map;
-  }, [data?.suggestions]);
-
   if (!isOpen) {
     return null;
   }
 
+  const invalidateAfterLog = async () => {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['diary', date] }),
+      queryClient.invalidateQueries({ queryKey: ['diary-suggestions', date] }),
+      queryClient.invalidateQueries({ queryKey: ['logs-summary'] }),
+    ]);
+  };
+
   const handleLogSuggestion = async (item: FoodSuggestionItem) => {
-    if (loggingFoodId !== null) return;
+    if (loggingFoodId !== null || busyAiKey !== null) return;
     setLoggingFoodId(item.food_id);
     setLogError(null);
     try {
@@ -168,11 +208,7 @@ export function BalanceSuggestionsModal({
         portion_id: item.portion_id,
       });
       setLoggedIds((prev) => ({ ...prev, [item.food_id]: true }));
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['diary', date] }),
-        queryClient.invalidateQueries({ queryKey: ['diary-suggestions', date] }),
-        queryClient.invalidateQueries({ queryKey: ['logs-summary'] }),
-      ]);
+      await invalidateAfterLog();
     } catch (err) {
       setLogError(getErrorMessage(err, `Could not log ${item.name}.`));
     } finally {
@@ -184,6 +220,7 @@ export function BalanceSuggestionsModal({
     if (aiLoading) return;
     setAiLoading(true);
     setAiError(null);
+    setLogError(null);
     try {
       const result = await fetchAiMealSuggestions({
         date,
@@ -191,10 +228,147 @@ export function BalanceSuggestionsModal({
         preferences: preferences.trim() || null,
       });
       setAiIdeas(result.ideas);
+      resetAiActionState();
     } catch (err) {
       setAiError(getErrorMessage(err, 'Could not generate AI meal ideas.'));
     } finally {
       setAiLoading(false);
+    }
+  };
+
+  const handleLogAiIngredient = async (
+    ideaIdx: number,
+    ingIdx: number,
+    ing: MatchedAiMealIdeaItem,
+  ) => {
+    const key = `ing-${ideaIdx}-${ingIdx}`;
+    if (busyAiKey !== null || loggingFoodId !== null) return;
+    setBusyAiKey(key);
+    setLogError(null);
+    try {
+      await createFoodLog({
+        log_date: date,
+        meal_slot: mealSlot,
+        food_id: ing.matched_food_id,
+        quantity: ing.recommended_quantity,
+        unit_type: ing.unit_type,
+        portion_id: ing.portion_id ?? null,
+      });
+      setLoggedAiItems((prev) => ({ ...prev, [`${ideaIdx}-${ingIdx}`]: true }));
+      await invalidateAfterLog();
+    } catch (err) {
+      setLogError(getErrorMessage(err, `Could not log ${ing.matched_food_name ?? ing.name}.`));
+    } finally {
+      setBusyAiKey(null);
+    }
+  };
+
+  const handleLogAllIngredients = async (
+    ideaIdx: number,
+    matchedEntries: Array<{ ingIdx: number; item: MatchedAiMealIdeaItem }>,
+  ) => {
+    if (matchedEntries.length === 0 || busyAiKey !== null || loggingFoodId !== null) return;
+    setBusyAiKey(`all-${ideaIdx}`);
+    setLogError(null);
+    const newlyLogged: Record<string, boolean> = {};
+    try {
+      for (const { ingIdx, item } of matchedEntries) {
+        await createFoodLog({
+          log_date: date,
+          meal_slot: mealSlot,
+          food_id: item.matched_food_id,
+          quantity: item.recommended_quantity,
+          unit_type: item.unit_type,
+          portion_id: item.portion_id ?? null,
+        });
+        newlyLogged[`${ideaIdx}-${ingIdx}`] = true;
+      }
+      setLoggedAiItems((prev) => ({ ...prev, ...newlyLogged }));
+      setAllLoggedIdeas((prev) => ({ ...prev, [ideaIdx]: true }));
+      await invalidateAfterLog();
+    } catch (err) {
+      if (Object.keys(newlyLogged).length > 0) {
+        setLoggedAiItems((prev) => ({ ...prev, ...newlyLogged }));
+        await invalidateAfterLog();
+      }
+      setLogError(getErrorMessage(err, 'Could not log all ingredients.'));
+    } finally {
+      setBusyAiKey(null);
+    }
+  };
+
+  const handleQuickLogDish = async (ideaIdx: number, idea: AiMealIdea) => {
+    if (busyAiKey !== null || loggingFoodId !== null) return;
+    setBusyAiKey(`quick-${ideaIdx}`);
+    setLogError(null);
+    try {
+      const fiber = Math.max(0, idea.estimated_fiber_g);
+      const carbs = Math.max(
+        0,
+        isNetCarbs ? idea.estimated_carbs_g + fiber : idea.estimated_carbs_g,
+      );
+      const created = await createFood({
+        name: idea.title,
+        source: 'custom',
+        basis_unit: 'serving',
+        basis_amount: 1,
+        serving_description: '1 serving',
+        calories_kcal: Math.max(0, idea.estimated_calories_kcal),
+        protein_g: Math.max(0, idea.estimated_protein_g),
+        carbs_g: carbs,
+        fat_g: Math.max(0, idea.estimated_fat_g),
+        fiber_g: fiber,
+      });
+      await createFoodLog({
+        log_date: date,
+        meal_slot: mealSlot,
+        food_id: created.id,
+        quantity: 1,
+        unit_type: 'serving',
+        portion_id: null,
+      });
+      setQuickLoggedIdeas((prev) => ({ ...prev, [ideaIdx]: true }));
+      await Promise.all([
+        invalidateAfterLog(),
+        queryClient.invalidateQueries({ queryKey: ['food-search'] }),
+      ]);
+    } catch (err) {
+      setLogError(getErrorMessage(err, `Could not quick-log ${idea.title}.`));
+    } finally {
+      setBusyAiKey(null);
+    }
+  };
+
+  const handleSaveAsRecipe = async (
+    ideaIdx: number,
+    idea: AiMealIdea,
+    matchedEntries: Array<{ ingIdx: number; item: MatchedAiMealIdeaItem }>,
+  ) => {
+    if (matchedEntries.length === 0 || busyAiKey !== null || loggingFoodId !== null) return;
+    setBusyAiKey(`recipe-${ideaIdx}`);
+    setLogError(null);
+    try {
+      const created = await createRecipe({
+        name: idea.title,
+        category: mealSlotCategory(idea.meal_slot),
+        servings_yield: 1,
+        instructions: idea.summary,
+        ingredients: matchedEntries.map(({ item }) => ({
+          ingredient_food_id: item.matched_food_id,
+          quantity: item.recommended_quantity,
+          unit_type: item.unit_type,
+          portion_id: item.portion_id ?? null,
+        })),
+      });
+      setSavedRecipeIds((prev) => ({ ...prev, [ideaIdx]: created.id }));
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['recipes'] }),
+        queryClient.invalidateQueries({ queryKey: ['food-search'] }),
+      ]);
+    } catch (err) {
+      setLogError(getErrorMessage(err, `Could not save ${idea.title} as a recipe.`));
+    } finally {
+      setBusyAiKey(null);
     }
   };
 
@@ -237,6 +411,8 @@ export function BalanceSuggestionsModal({
         },
       ]
     : [];
+
+  const anyActionBusy = busyAiKey !== null || loggingFoodId !== null;
 
   return (
     <div
@@ -525,7 +701,7 @@ export function BalanceSuggestionsModal({
                         <button
                           type="button"
                           onClick={() => void handleLogSuggestion(item)}
-                          disabled={loggingFoodId !== null}
+                          disabled={anyActionBusy}
                           className={[
                             'inline-flex items-center gap-1 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-60',
                             wasLogged
@@ -603,82 +779,183 @@ export function BalanceSuggestionsModal({
                 </p>
               ) : (
                 <div className="space-y-3">
-                  {(aiIdeas ?? []).map((idea, idx) => (
-                    <article
-                      key={idx}
-                      className="space-y-2.5 rounded-lg border border-zinc-200 bg-white p-3.5 dark:border-zinc-800 dark:bg-zinc-950/50"
-                    >
-                      <div className="flex flex-wrap items-start justify-between gap-2">
-                        <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-                          {idea.title}
-                        </h3>
-                        <span className="rounded border border-zinc-200 bg-zinc-50 px-1.5 py-0.5 text-[10px] font-medium capitalize text-zinc-600 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300">
-                          {idea.meal_slot}
-                        </span>
-                      </div>
+                  {(aiIdeas ?? []).map((idea, ideaIdx) => {
+                    const matchedEntries: Array<{ ingIdx: number; item: MatchedAiMealIdeaItem }> =
+                      [];
+                    idea.items.forEach((ing, ingIdx) => {
+                      if (isMatchedAiItem(ing)) {
+                        matchedEntries.push({ ingIdx, item: ing });
+                      }
+                    });
 
-                      <p className="text-xs text-zinc-600 dark:text-zinc-300">{idea.summary}</p>
-                      <p className="text-xs text-emerald-700 dark:text-emerald-400">
-                        {idea.why_it_fits}
-                      </p>
+                    const allBusy = busyAiKey === `all-${ideaIdx}`;
+                    const quickBusy = busyAiKey === `quick-${ideaIdx}`;
+                    const recipeBusy = busyAiKey === `recipe-${ideaIdx}`;
+                    const allLogged = Boolean(allLoggedIdeas[ideaIdx]);
+                    const quickLogged = Boolean(quickLoggedIdeas[ideaIdx]);
+                    const savedRecipeId = savedRecipeIds[ideaIdx];
 
-                      <div className="tabular-nums flex flex-wrap gap-2 rounded-md border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-[11px] text-zinc-600 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300">
-                        <span className="font-semibold text-zinc-900 dark:text-zinc-100">
-                          {Math.round(idea.estimated_calories_kcal)} kcal
-                        </span>
-                        <span>P {formatMacro(idea.estimated_protein_g)}g</span>
-                        <span>
-                          {isNetCarbs ? 'NC' : 'C'} {formatMacro(idea.estimated_carbs_g)}g
-                        </span>
-                        <span>F {formatMacro(idea.estimated_fat_g)}g</span>
-                        <span>Fiber {formatMacro(idea.estimated_fiber_g)}g</span>
-                      </div>
+                    return (
+                      <article
+                        key={ideaIdx}
+                        className="space-y-2.5 rounded-lg border border-zinc-200 bg-white p-3.5 dark:border-zinc-800 dark:bg-zinc-950/50"
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                            {idea.title}
+                          </h3>
+                          <span className="rounded border border-zinc-200 bg-zinc-50 px-1.5 py-0.5 text-[10px] font-medium capitalize text-zinc-600 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300">
+                            {idea.meal_slot}
+                          </span>
+                        </div>
 
-                      {idea.items.length > 0 && (
-                        <ul className="space-y-1.5 border-t border-zinc-200 pt-2 dark:border-zinc-800">
-                          {idea.items.map((ing, ingIdx) => {
-                            const matched =
-                              ing.matched_food_id !== null
-                                ? suggestionById.get(ing.matched_food_id)
-                                : undefined;
-                            const isLogging = matched && loggingFoodId === matched.food_id;
-                            const wasLogged = matched && Boolean(loggedIds[matched.food_id]);
+                        <p className="text-xs text-zinc-600 dark:text-zinc-300">{idea.summary}</p>
+                        <p className="text-xs text-emerald-700 dark:text-emerald-400">
+                          {idea.why_it_fits}
+                        </p>
 
-                            return (
-                              <li
-                                key={ingIdx}
-                                className="flex items-center justify-between gap-2 text-xs"
-                              >
-                                <span className="text-zinc-700 dark:text-zinc-300">
-                                  {ing.name}{' '}
-                                  <span className="text-zinc-400 dark:text-zinc-500">
-                                    ({ing.amount})
-                                  </span>
-                                </span>
-                                {matched && (
-                                  <button
-                                    type="button"
-                                    onClick={() => void handleLogSuggestion(matched)}
-                                    disabled={loggingFoodId !== null}
-                                    className="inline-flex shrink-0 items-center gap-1 rounded border border-emerald-600/30 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-800 hover:bg-emerald-100 disabled:opacity-60 dark:border-emerald-500/30 dark:bg-emerald-950/60 dark:text-emerald-300"
-                                  >
-                                    {isLogging ? (
-                                      <Loader2 className="h-3 w-3 animate-spin" />
-                                    ) : wasLogged ? (
-                                      <Check className="h-3 w-3" />
-                                    ) : (
-                                      <Plus className="h-3 w-3" />
+                        <div className="tabular-nums flex flex-wrap gap-2 rounded-md border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-[11px] text-zinc-600 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300">
+                          <span className="font-semibold text-zinc-900 dark:text-zinc-100">
+                            {Math.round(idea.estimated_calories_kcal)} kcal
+                          </span>
+                          <span>P {formatMacro(idea.estimated_protein_g)}g</span>
+                          <span>
+                            {isNetCarbs ? 'NC' : 'C'} {formatMacro(idea.estimated_carbs_g)}g
+                          </span>
+                          <span>F {formatMacro(idea.estimated_fat_g)}g</span>
+                          <span>Fiber {formatMacro(idea.estimated_fiber_g)}g</span>
+                        </div>
+
+                        {idea.items.length > 0 && (
+                          <ul className="space-y-2 border-t border-zinc-200 pt-2 dark:border-zinc-800">
+                            {idea.items.map((ing, ingIdx) => {
+                              const matched = isMatchedAiItem(ing) ? ing : null;
+                              const isLogging = busyAiKey === `ing-${ideaIdx}-${ingIdx}`;
+                              const wasLogged = Boolean(loggedAiItems[`${ideaIdx}-${ingIdx}`]);
+
+                              return (
+                                <li
+                                  key={ingIdx}
+                                  className="flex items-start justify-between gap-2 text-xs"
+                                >
+                                  <div className="min-w-0 flex-1">
+                                    <p className="text-zinc-800 dark:text-zinc-200">
+                                      {ing.name}{' '}
+                                      <span className="text-zinc-400 dark:text-zinc-500">
+                                        ({ing.amount})
+                                      </span>
+                                    </p>
+                                    {matched && (
+                                      <p className="truncate text-[11px] text-zinc-500 dark:text-zinc-400">
+                                        Matched: {matched.matched_food_name ?? matched.name}
+                                        {matched.unit_label ? ` · ${matched.unit_label}` : ''}
+                                      </p>
                                     )}
-                                    <span>{wasLogged ? 'Logged' : 'Log'}</span>
-                                  </button>
+                                  </div>
+                                  {matched && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        void handleLogAiIngredient(ideaIdx, ingIdx, matched)
+                                      }
+                                      disabled={anyActionBusy}
+                                      className={[
+                                        'inline-flex shrink-0 items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-60',
+                                        wasLogged
+                                          ? 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-700 dark:bg-emerald-950/70 dark:text-emerald-300'
+                                          : 'border-emerald-600/30 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 dark:border-emerald-500/30 dark:bg-emerald-950/60 dark:text-emerald-300',
+                                      ].join(' ')}
+                                    >
+                                      {isLogging ? (
+                                        <Loader2 className="h-3 w-3 animate-spin" />
+                                      ) : wasLogged ? (
+                                        <Check className="h-3 w-3" />
+                                      ) : (
+                                        <Plus className="h-3 w-3" />
+                                      )}
+                                      <span>{wasLogged ? 'Logged' : 'Log'}</span>
+                                    </button>
+                                  )}
+                                </li>
+                              );
+                            })}
+                          </ul>
+                        )}
+
+                        {/* Card-Level Actions */}
+                        <div className="flex flex-wrap items-center gap-2 border-t border-zinc-200 pt-2.5 dark:border-zinc-800">
+                          {matchedEntries.length >= 1 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleLogAllIngredients(ideaIdx, matchedEntries)
+                              }
+                              disabled={anyActionBusy}
+                              className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-60"
+                            >
+                              {allBusy ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : allLogged ? (
+                                <Check className="h-3.5 w-3.5" />
+                              ) : (
+                                <Plus className="h-3.5 w-3.5" />
+                              )}
+                              <span>{allLogged ? 'Logged All' : 'Log All Ingredients'}</span>
+                            </button>
+                          )}
+
+                          <button
+                            type="button"
+                            onClick={() => void handleQuickLogDish(ideaIdx, idea)}
+                            disabled={anyActionBusy}
+                            className={[
+                              'inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-60',
+                              quickLogged
+                                ? 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-700 dark:bg-emerald-950/70 dark:text-emerald-300'
+                                : 'border-zinc-300 bg-white text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800',
+                            ].join(' ')}
+                          >
+                            {quickBusy ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : quickLogged ? (
+                              <Check className="h-3.5 w-3.5" />
+                            ) : (
+                              <Plus className="h-3.5 w-3.5" />
+                            )}
+                            <span>{quickLogged ? 'Logged' : 'Quick Log Dish'}</span>
+                          </button>
+
+                          {matchedEntries.length >= 1 &&
+                            (savedRecipeId ? (
+                              <Link
+                                to={`/recipes/${savedRecipeId}`}
+                                onClick={onClose}
+                                className="inline-flex items-center gap-1.5 rounded-md border border-emerald-300 bg-emerald-50 px-2.5 py-1.5 text-xs font-medium text-emerald-800 transition-colors hover:bg-emerald-100 dark:border-emerald-700 dark:bg-emerald-950/70 dark:text-emerald-300"
+                              >
+                                <Check className="h-3.5 w-3.5" />
+                                <span>Saved · View</span>
+                              </Link>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleSaveAsRecipe(ideaIdx, idea, matchedEntries)
+                                }
+                                disabled={anyActionBusy}
+                                className="inline-flex items-center gap-1.5 rounded-md border border-zinc-300 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 transition-colors hover:bg-zinc-50 disabled:cursor-not-allowed disabled:opacity-60 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                              >
+                                {recipeBusy ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                  <ChefHat className="h-3.5 w-3.5" />
                                 )}
-                              </li>
-                            );
-                          })}
-                        </ul>
-                      )}
-                    </article>
-                  ))}
+                                <span>Save as Recipe</span>
+                              </button>
+                            ))}
+                        </div>
+                      </article>
+                    );
+                  })}
                 </div>
               )}
             </div>

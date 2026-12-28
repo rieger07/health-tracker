@@ -74,6 +74,11 @@ class AiMealIdeaItem(BaseModel):
     name: str
     amount: str
     matched_food_id: int | None = None
+    matched_food_name: str | None = None
+    recommended_quantity: float | None = None
+    unit_type: UnitType | None = None
+    portion_id: int | None = None
+    unit_label: str | None = None
 
 
 class AiMealIdea(BaseModel):
@@ -95,5 +100,26 @@ class AiMealSuggestionsOut(BaseModel):
     ideas: list[AiMealIdea]
 
 
+class _GeminiAiMealIdeaItem(BaseModel):
+    name: str
+    amount: str
+    matched_food_id: int | None = None
+    search_query: str | None = None
+    quantity_g: float | None = None
+
+
+class _GeminiAiMealIdea(BaseModel):
+    title: str
+    meal_slot: MealSlot
+    summary: str
+    why_it_fits: str
+    estimated_calories_kcal: float
+    estimated_protein_g: float
+    estimated_carbs_g: float
+    estimated_fat_g: float
+    estimated_fiber_g: float
+    items: list[_GeminiAiMealIdeaItem]
+
+
 class _GeminiAiMealSuggestionsPayload(BaseModel):
-    ideas: list[AiMealIdea]
+    ideas: list[_GeminiAiMealIdea]

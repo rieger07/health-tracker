@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.database import sync_food_fts
 from app.models.food import Food, FoodNutrient, FoodPortion, Nutrient
 
 
@@ -73,6 +74,8 @@ def _add_food(
 
     db.commit()
     db.refresh(food)
+    sync_food_fts(db, food)
+    db.commit()
     return food
 
 
@@ -545,3 +548,195 @@ def test_ai_suggestions_mocked_and_sanitizes_unknown_food_ids(
     assert items[0]["matched_food_id"] == foods["greek_yogurt"].id
     assert items[1]["matched_food_id"] is None
     assert "quick and dairy-friendly" in captured_prompts[0]
+
+
+def test_ai_suggestions_auto_matches_shrimp_broccoli_lemon_and_protects_private_foods(
+    client: TestClient, db_session: Session, monkeypatch
+) -> None:
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "fake-test-key")
+
+    # Alice creates a private food that Bob must never match.
+    r_a = client.post(
+        "/api/auth/register",
+        json={"email": "alice_ai@example.com", "display_name": "Alice", "password": "password123"},
+    )
+    assert r_a.status_code == 201
+    alice_id = r_a.json()["id"]
+    private_food = _add_food(
+        db_session,
+        name="Alice Secret Protein Pudding",
+        owner_user_id=alice_id,
+        source="custom",
+        basis_unit="serving",
+        basis_amount=1.0,
+        calories_kcal=150.0,
+        protein_g=25.0,
+        carbs_g=5.0,
+        fat_g=2.0,
+    )
+
+    # Global USDA-like foods (include raw shrimp to verify cooked preference!).
+    _add_food(
+        db_session,
+        name="Crustaceans, shrimp, raw",
+        category="Finfish and Shellfish Products",
+        calories_kcal=85.0,
+        protein_g=20.1,
+        carbs_g=0.0,
+        fat_g=0.5,
+    )
+    shrimp_cooked = _add_food(
+        db_session,
+        name="Crustaceans, shrimp, cooked",
+        category="Finfish and Shellfish Products",
+        calories_kcal=99.0,
+        protein_g=24.0,
+        carbs_g=0.2,
+        fat_g=0.3,
+    )
+    broccoli_cooked = _add_food(
+        db_session,
+        name="Broccoli, cooked, boiled, drained",
+        category="Vegetables and Vegetable Products",
+        calories_kcal=35.0,
+        protein_g=2.4,
+        carbs_g=7.2,
+        fat_g=0.4,
+        fiber_g=3.3,
+        portions=[{"label": "1 cup, chopped", "gram_weight": 156.0, "is_default": True}],
+    )
+    lemon_juice = _add_food(
+        db_session,
+        name="Lemon juice, raw",
+        category="Fruits and Fruit Juices",
+        calories_kcal=22.0,
+        protein_g=0.4,
+        carbs_g=6.9,
+        fat_g=0.2,
+        portions=[{"label": "1 tbsp", "gram_weight": 15.0, "is_default": True}],
+    )
+
+    # Register & log in as Bob.
+    r_b = client.post(
+        "/api/auth/register",
+        json={"email": "bob_ai@example.com", "display_name": "Bob", "password": "password123"},
+    )
+    assert r_b.status_code == 201
+
+    class _FakeModels:
+        def generate_content(self, *, model, contents, config):
+            return types.SimpleNamespace(
+                parsed={
+                    "ideas": [
+                        {
+                            "title": "Lemon Garlic Steamed Shrimp with Broccoli",
+                            "meal_slot": "dinner",
+                            "summary": "High-protein steamed shrimp with bright lemon broccoli.",
+                            "why_it_fits": "Hits protein and fiber targets with minimal fat.",
+                            "estimated_calories_kcal": 410.0,
+                            "estimated_protein_g": 88.0,
+                            "estimated_carbs_g": 24.0,
+                            "estimated_fat_g": 2.5,
+                            "estimated_fiber_g": 10.0,
+                            "items": [
+                                {
+                                    "name": "Shrimp, peeled and steamed",
+                                    "amount": "12 oz",
+                                    "matched_food_id": None,
+                                    "search_query": "shrimp cooked",
+                                    "quantity_g": 340.0,
+                                },
+                                {
+                                    "name": "Steamed broccoli",
+                                    "amount": "2 cups",
+                                    "matched_food_id": None,
+                                    "search_query": "broccoli cooked",
+                                    "quantity_g": 312.0,
+                                },
+                                {
+                                    "name": "Fresh lemon juice",
+                                    "amount": "1 tbsp",
+                                    "matched_food_id": None,
+                                    "search_query": "lemon juice",
+                                    "quantity_g": 15.0,
+                                },
+                                {
+                                    "name": "Alice Secret Protein Pudding",
+                                    "amount": "1 serving",
+                                    "matched_food_id": private_food.id,
+                                    "search_query": "Alice Secret Protein Pudding",
+                                    "quantity_g": 150.0,
+                                },
+                            ],
+                        }
+                    ]
+                }
+            )
+
+    class _FakeClient:
+        def __init__(self, api_key: str) -> None:
+            self.models = _FakeModels()
+
+    fake_genai = types.ModuleType("google.genai")
+    fake_genai.Client = _FakeClient  # type: ignore[attr-defined]
+    fake_genai_types = types.ModuleType("google.genai.types")
+
+    class _FakeConfig:
+        def __init__(self, **kwargs) -> None:
+            self.__dict__.update(kwargs)
+
+    fake_genai_types.GenerateContentConfig = _FakeConfig  # type: ignore[attr-defined]
+    fake_genai.types = fake_genai_types  # type: ignore[attr-defined]
+    fake_google = types.ModuleType("google")
+    fake_google.genai = fake_genai  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
+    monkeypatch.setitem(sys.modules, "google.genai.types", fake_genai_types)
+
+    today = date.today().isoformat()
+    resp = client.post(
+        "/api/logs/suggestions/ai",
+        json={"date": today, "focus": "auto"},
+    )
+    assert resp.status_code == 200, resp.text
+    items = resp.json()["ideas"][0]["items"]
+
+    shrimp_item, broccoli_item, lemon_item, private_item = items
+
+    # Auto-matched cooked shrimp (not raw!), 12 oz.
+    assert shrimp_item["matched_food_id"] == shrimp_cooked.id
+    assert shrimp_item["matched_food_name"] == shrimp_cooked.name
+    assert shrimp_item["unit_type"] == "oz"
+    assert shrimp_item["recommended_quantity"] == pytest.approx(12.0)
+
+    # Auto-matched cooked broccoli, 2 cups portion.
+    assert broccoli_item["matched_food_id"] == broccoli_cooked.id
+    assert broccoli_item["unit_type"] == "portion"
+    assert broccoli_item["recommended_quantity"] == pytest.approx(2.0)
+    assert broccoli_item["portion_id"] == broccoli_cooked.portions[0].id
+
+    # Auto-matched lemon juice, 1 tbsp portion.
+    assert lemon_item["matched_food_id"] == lemon_juice.id
+    assert lemon_item["unit_type"] == "portion"
+    assert lemon_item["recommended_quantity"] == pytest.approx(1.0)
+    assert lemon_item["portion_id"] == lemon_juice.portions[0].id
+
+    # Private food belonging to Alice must NOT be matched or leaked to Bob.
+    assert private_item["matched_food_id"] is None
+    assert private_item["matched_food_name"] is None
+
+    # Every matched item logs cleanly via POST /api/logs -> 201!
+    for matched in (shrimp_item, broccoli_item, lemon_item):
+        log_resp = client.post(
+            "/api/logs",
+            json={
+                "log_date": today,
+                "meal_slot": "dinner",
+                "food_id": matched["matched_food_id"],
+                "quantity": matched["recommended_quantity"],
+                "unit_type": matched["unit_type"],
+                "portion_id": matched["portion_id"],
+            },
+        )
+        assert log_resp.status_code == 201, log_resp.text

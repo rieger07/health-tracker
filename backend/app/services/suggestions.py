@@ -25,6 +25,7 @@ from app.schemas.suggestions import (
     RemainingTargets,
     SuggestionFocus,
     UnitType,
+    _GeminiAiMealIdeaItem,
     _GeminiAiMealSuggestionsPayload,
 )
 from app.services.diary import get_daily_diary
@@ -778,6 +779,262 @@ def _call_gemini_suggestions(
     return _parse_gemini_ideas(response)
 
 
+_COOKED_CUE_WORDS = (
+    "cooked",
+    "steamed",
+    "roasted",
+    "baked",
+    "grilled",
+    "poached",
+    "scrambled",
+    "boiled",
+    "sauteed",
+    "sautéed",
+    "fried",
+    "broiled",
+    "braised",
+)
+_AMOUNT_RE = re.compile(
+    r"^\s*(?:(?P<whole>\d+)\s+)?(?P<frac>\d+/\d+|\d+(?:\.\d+)?)\s*(?P<unit>[a-zA-Z]+)?",
+)
+_UNIT_ALIASES: dict[str, str] = {
+    "oz": "oz",
+    "ounce": "oz",
+    "ounces": "oz",
+    "g": "g",
+    "gram": "g",
+    "grams": "g",
+    "lb": "lb",
+    "lbs": "lb",
+    "pound": "lb",
+    "pounds": "lb",
+    "cup": "cup",
+    "cups": "cup",
+    "tbsp": "tbsp",
+    "tbs": "tbsp",
+    "tablespoon": "tbsp",
+    "tablespoons": "tbsp",
+    "tsp": "tsp",
+    "teaspoon": "tsp",
+    "teaspoons": "tsp",
+    "slice": "slice",
+    "slices": "slice",
+    "scoop": "scoop",
+    "scoops": "scoop",
+    "medium": "medium",
+    "large": "large",
+    "small": "small",
+    "serving": "serving",
+    "servings": "serving",
+}
+_PORTION_SEARCH_ALIASES: dict[str, tuple[str, ...]] = {
+    "cup": ("cup",),
+    "tbsp": ("tbsp", "tablespoon"),
+    "tsp": ("tsp", "teaspoon"),
+    "slice": ("slice",),
+    "scoop": ("scoop",),
+    "medium": ("medium",),
+    "large": ("large",),
+    "small": ("small",),
+}
+
+
+def _parse_amount(raw_amount: str | None) -> tuple[float | None, str | None]:
+    if not raw_amount:
+        return None, None
+    match = _AMOUNT_RE.match(raw_amount.strip())
+    if not match:
+        return None, None
+    frac_str = match.group("frac")
+    whole_str = match.group("whole")
+    try:
+        if "/" in frac_str:
+            num, den = frac_str.split("/", 1)
+            val = float(num) / float(den)
+        else:
+            val = float(frac_str)
+        if whole_str:
+            val += float(whole_str)
+    except (ValueError, ZeroDivisionError):
+        return None, None
+    if val <= 0:
+        return None, None
+    raw_unit = match.group("unit")
+    norm_unit = _UNIT_ALIASES.get(raw_unit.lower()) if raw_unit else None
+    return val, norm_unit
+
+
+def _load_visible_food_with_portions(
+    db: Session,
+    food_id: int,
+    user: User,
+    shared_owner_ids: set[int],
+) -> Food | None:
+    food = db.scalar(
+        select(Food)
+        .options(selectinload(Food.portions))
+        .where(Food.id == food_id, Food.is_archived.is_(False))
+    )
+    if food is None:
+        return None
+    if food.owner_user_id is None or food.owner_user_id == user.id:
+        return food
+    if food.owner_user_id in shared_owner_ids:
+        return food
+    return None
+
+
+def _pick_food_match_from_search(
+    db: Session,
+    user: User,
+    raw_item: _GeminiAiMealIdeaItem,
+    shared_owner_ids: set[int],
+) -> Food | None:
+    from app.routers.foods import _search_foods_impl
+
+    queries: list[str] = []
+    if raw_item.search_query and raw_item.search_query.strip():
+        queries.append(raw_item.search_query.strip())
+    if raw_item.name and raw_item.name.strip():
+        cleaned_name = raw_item.name.strip()
+        if cleaned_name.lower() not in {q.lower() for q in queries}:
+            queries.append(cleaned_name)
+
+    if not queries:
+        return None
+
+    intent_text = f"{raw_item.name or ''} {raw_item.search_query or ''}".lower()
+    wants_cooked = any(word in intent_text for word in _COOKED_CUE_WORDS)
+
+    for query in queries:
+        summaries = _search_foods_impl(db, user, query, None, None, 8, 0)
+        if not summaries:
+            continue
+
+        ids = [s.id for s in summaries]
+        foods_by_id = {
+            f.id: f
+            for f in db.scalars(
+                select(Food)
+                .options(selectinload(Food.portions))
+                .where(
+                    Food.id.in_(ids),
+                    Food.is_archived.is_(False),
+                )
+            ).all()
+        }
+        ordered = [
+            foods_by_id[fid]
+            for fid in ids
+            if fid in foods_by_id
+            and (
+                foods_by_id[fid].owner_user_id is None
+                or foods_by_id[fid].owner_user_id == user.id
+                or foods_by_id[fid].owner_user_id in shared_owner_ids
+            )
+        ]
+        if not ordered:
+            continue
+
+        non_noise = [f for f in ordered if not _is_noise_food(f)]
+        pool = non_noise if non_noise else ordered
+
+        def _prep_rank(idx_and_food: tuple[int, Food]) -> tuple[int, int]:
+            idx, f = idx_and_food
+            nl = (f.name or "").lower()
+            is_raw = ", raw" in nl or nl.endswith(" raw")
+            is_cooked = any(word in nl for word in _COOKED_CUE_WORDS)
+            if wants_cooked:
+                if is_cooked and not is_raw:
+                    return (0, idx)
+                if not is_raw:
+                    return (1, idx)
+                return (2, idx)
+            return (0, idx)
+
+        best_food = min(enumerate(pool), key=_prep_rank)[1]
+        return best_food
+
+    return None
+
+
+def _resolve_ai_idea_item(
+    db: Session,
+    user: User,
+    raw_item: _GeminiAiMealIdeaItem,
+    shared_owner_ids: set[int],
+) -> AiMealIdeaItem:
+    food: Food | None = None
+    if raw_item.matched_food_id is not None:
+        food = _load_visible_food_with_portions(
+            db, raw_item.matched_food_id, user, shared_owner_ids
+        )
+
+    if food is None:
+        food = _pick_food_match_from_search(db, user, raw_item, shared_owner_ids)
+
+    if food is None:
+        return AiMealIdeaItem(
+            name=raw_item.name,
+            amount=raw_item.amount,
+            matched_food_id=None,
+        )
+
+    parsed_qty, parsed_unit = _parse_amount(raw_item.amount)
+    resolved: tuple[float, UnitType, int | None, str] | None = None
+
+    def _try_unit(qty: float, unit_type: UnitType, portion_id: int | None) -> bool:
+        nonlocal resolved
+        try:
+            _g, _factor, label = resolve_food_unit(db, food, qty, unit_type, portion_id)
+        except HTTPException:
+            return False
+        resolved = (qty, unit_type, portion_id, label)
+        return True
+
+    if parsed_qty is not None and parsed_unit in ("g", "oz", "lb"):
+        _try_unit(parsed_qty, parsed_unit, None)  # type: ignore[arg-type]
+
+    if resolved is None and parsed_qty is not None and parsed_unit in _PORTION_SEARCH_ALIASES:
+        aliases = _PORTION_SEARCH_ALIASES[parsed_unit]
+        for portion in food.portions:
+            pl = (portion.label or "").lower()
+            if any(re.search(rf"\b{re.escape(alias)}\b", pl) for alias in aliases):
+                if _try_unit(parsed_qty, "portion", portion.id):
+                    break
+
+    if resolved is None and parsed_qty is not None and parsed_unit == "serving":
+        _try_unit(parsed_qty, "serving", None)
+
+    if resolved is None and raw_item.quantity_g is not None and raw_item.quantity_g > 0:
+        _try_unit(round(float(raw_item.quantity_g), 1), "g", None)
+
+    if resolved is None:
+        default_serving = _pick_default_serving(db, food)
+        if default_serving is not None:
+            d_qty, d_unit, d_portion_id, _d_grams, _d_factor, d_label = default_serving
+            resolved = (d_qty, d_unit, d_portion_id, d_label)
+
+    if resolved is None:
+        return AiMealIdeaItem(
+            name=raw_item.name,
+            amount=raw_item.amount,
+            matched_food_id=None,
+        )
+
+    rec_qty, rec_unit, rec_portion_id, rec_label = resolved
+    return AiMealIdeaItem(
+        name=raw_item.name,
+        amount=raw_item.amount,
+        matched_food_id=food.id,
+        matched_food_name=food.name,
+        recommended_quantity=rec_qty,
+        unit_type=rec_unit,
+        portion_id=rec_portion_id,
+        unit_label=rec_label,
+    )
+
+
 def prepare_ai_suggestions_prompt(
     db: Session,
     user: User,
@@ -841,9 +1098,63 @@ def prepare_ai_suggestions_prompt(
         "- Return 3 practical meal ideas in `ideas`.\n"
         "- Respect exceeded budgets (e.g., if fat remaining <= 5g, keep meals very lean).\n"
         "- Only set `matched_food_id` to an exact integer ID listed above; otherwise use null.\n"
+        "- For EVERY ingredient in `items`, also provide:\n"
+        "  - `search_query`: a short, clean food name for database lookup (e.g. \"shrimp cooked\", \"broccoli cooked\", \"lemon juice\").\n"
+        "  - `quantity_g`: estimated gram weight matching `amount` (e.g. \"12 oz\" -> 340, \"2 cups\" -> 180, \"1 tbsp\" -> 15).\n"
         "- Keep summaries and `why_it_fits` concise and concrete.\n"
     )
     return prompt, visible_food_ids
+
+
+def resolve_ai_meal_suggestions(
+    db: Session,
+    user: User,
+    raw: _GeminiAiMealSuggestionsPayload,
+    target_date: date,
+    focus: SuggestionFocus,
+) -> AiMealSuggestionsOut:
+    shared_owner_ids = set(get_shared_owner_ids(db, user.id))
+    ideas: list[AiMealIdea] = []
+    for idea in raw.ideas:
+        resolved_items = [
+            _resolve_ai_idea_item(db, user, item, shared_owner_ids)
+            for item in idea.items
+        ]
+        ideas.append(
+            AiMealIdea(
+                title=idea.title,
+                meal_slot=idea.meal_slot,
+                summary=idea.summary,
+                why_it_fits=idea.why_it_fits,
+                estimated_calories_kcal=idea.estimated_calories_kcal,
+                estimated_protein_g=idea.estimated_protein_g,
+                estimated_carbs_g=idea.estimated_carbs_g,
+                estimated_fat_g=idea.estimated_fat_g,
+                estimated_fiber_g=idea.estimated_fiber_g,
+                items=resolved_items,
+            )
+        )
+    return AiMealSuggestionsOut(date=target_date, focus=focus, ideas=ideas)
+
+
+def call_gemini_meal_suggestions(prompt: str) -> _GeminiAiMealSuggestionsPayload:
+    api_key = settings.GEMINI_API_KEY
+    if not api_key:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Gemini API is not configured. Set GEMINI_API_KEY to enable AI meal suggestions.",
+        )
+
+    try:
+        return _call_gemini_suggestions(prompt, api_key, settings.GEMINI_MODEL)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Gemini meal suggestions request failed")
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Gemini meal suggestion failed: {exc}",
+        ) from exc
 
 
 def sanitize_ai_ideas(

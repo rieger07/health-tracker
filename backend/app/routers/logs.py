@@ -34,9 +34,10 @@ from app.services.diary import (
     update_food_log,
 )
 from app.services.suggestions import (
-    generate_ai_meal_suggestions,
+    call_gemini_meal_suggestions,
     get_daily_suggestions,
     prepare_ai_suggestions_prompt,
+    resolve_ai_meal_suggestions,
 )
 
 router = APIRouter(prefix="/logs", tags=["logs"])
@@ -95,19 +96,20 @@ async def get_ai_suggestions_route(
             detail="Gemini API is not configured. Set GEMINI_API_KEY to enable AI meal suggestions.",
         )
     target_date = payload.date or date.today()
-    prompt, visible_food_ids = prepare_ai_suggestions_prompt(
+    prompt, _visible_food_ids = prepare_ai_suggestions_prompt(
         db,
         current_user,
         target_date,
         payload.focus,
         payload.preferences,
     )
-    return await run_in_threadpool(
-        generate_ai_meal_suggestions,
-        prompt,
+    raw_ideas = await run_in_threadpool(call_gemini_meal_suggestions, prompt)
+    return resolve_ai_meal_suggestions(
+        db,
+        current_user,
+        raw_ideas,
         target_date,
         payload.focus,
-        visible_food_ids,
     )
 
 
