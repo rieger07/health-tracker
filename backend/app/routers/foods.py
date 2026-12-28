@@ -53,21 +53,21 @@ _SOURCE_RANK: dict[str, int] = {
 _STOP_WORDS = frozenset({"and", "with", "of", "in", "the", "a", "or", "for", "to"})
 
 _CULINARY_ALIASES: dict[str, str] = {
-    "prime rib": '("prime"* "rib"*) OR ("beef"* "rib"* "roast"*)',
-    "ribeye": '("ribeye"*) OR ("rib"* "eye"*)',
-    "rib eye": '("ribeye"*) OR ("rib"* "eye"*)',
-    "strip steak": '("strip"* "steak"*) OR ("beef"* "short"* "loin"*)',
-    "ny strip": '("strip"* "steak"*) OR ("beef"* "short"* "loin"*)',
-    "filet mignon": '("filet"* "mignon"*) OR ("beef"* "tenderloin"*)',
-    "ground beef": '("ground"* "beef"*) OR ("hamburger"*)',
-    "hamburger": '("ground"* "beef"*) OR ("hamburger"*)',
-    "bell pepper": '("bell"* "pepper"*) OR ("peppers"* "sweet"*)',
-    "green onion": '("green"* "onion"*) OR ("onions"* "spring"*) OR ("scallion"*)',
-    "scallion": '("green"* "onion"*) OR ("onions"* "spring"*) OR ("scallion"*)',
-    "cilantro": '("cilantro"*) OR ("coriander"* "leaves"*)',
-    "heavy cream": '("heavy"* "cream"*) OR ("cream"* "fluid"* "heavy"*)',
-    "mac and cheese": '("mac"* "cheese"*) OR ("macaroni"* "cheese"*)',
-    "mac n cheese": '("mac"* "cheese"*) OR ("macaroni"* "cheese"*)',
+    "prime rib": '("prime"* AND "rib"*) OR ("beef"* AND "rib"* AND "roast"*)',
+    "ribeye": '("ribeye"*) OR ("rib"* AND "eye"*)',
+    "rib eye": '("ribeye"*) OR ("rib"* AND "eye"*)',
+    "strip steak": '("strip"* AND "steak"*) OR ("beef"* AND "short"* AND "loin"*)',
+    "ny strip": '("strip"* AND "steak"*) OR ("beef"* AND "short"* AND "loin"*)',
+    "filet mignon": '("filet"* AND "mignon"*) OR ("beef"* AND "tenderloin"*)',
+    "ground beef": '("ground"* AND "beef"*) OR ("hamburger"*)',
+    "hamburger": '("ground"* AND "beef"*) OR ("hamburger"*)',
+    "bell pepper": '("bell"* AND "pepper"*) OR ("peppers"* AND "sweet"*)',
+    "green onion": '("green"* AND "onion"*) OR ("onions"* AND "spring"*) OR ("scallion"*)',
+    "scallion": '("green"* AND "onion"*) OR ("onions"* AND "spring"*) OR ("scallion"*)',
+    "cilantro": '("cilantro"*) OR ("coriander"* AND "leaves"*)',
+    "heavy cream": '("heavy"* AND "cream"*) OR ("cream"* AND "fluid"* AND "heavy"*)',
+    "mac and cheese": '("mac"* AND "cheese"*) OR ("macaroni"* AND "cheese"*)',
+    "mac n cheese": '("mac"* AND "cheese"*) OR ("macaroni"* AND "cheese"*)',
 }
 
 
@@ -124,7 +124,7 @@ def sanitize_fts_query(raw_query: str) -> str:
     if alias is not None:
         return alias
     meaningful = [t for t in tokens if t not in _STOP_WORDS] or tokens
-    return " ".join(_token_fts_clause(token) for token in meaningful)
+    return " AND ".join(_token_fts_clause(token) for token in meaningful)
 
 
 def _build_relaxed_or_query(tokens: list[str]) -> str:

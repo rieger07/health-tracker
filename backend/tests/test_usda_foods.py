@@ -1114,3 +1114,33 @@ def test_food_image_url_in_search_detail_create_and_update(
     update_res = client.put(f"/api/foods/{food_id}", json={"calories_kcal": 195})
     assert update_res.status_code == 200
     assert update_res.json()["image_url"] == expected_url
+
+
+def test_fts5_explicit_and_on_plural_multiword_queries_and_aliases(
+    db_session: Session,
+    auth_client,
+) -> None:
+    from app.routers.foods import _CULINARY_ALIASES, sanitize_fts_query
+
+    assert (
+        sanitize_fts_query("egg whites liquid")
+        == '"egg"* AND ("whites"* OR "white"*) AND "liquid"*'
+    )
+
+    seed_starter_foods(db_session)
+    client: TestClient = auth_client(email="ftsplural@example.com", display_name="FTS")
+
+    for query in (
+        "egg whites liquid",
+        "chicken breasts raw",
+        "baked sweet potatoes",
+        "almonds berries",
+    ):
+        res = client.get("/api/foods/search", params={"q": query})
+        assert res.status_code == 200, f"Query failed for {query!r}: {res.text}"
+        assert isinstance(res.json(), list)
+
+    for alias_key in _CULINARY_ALIASES:
+        res = client.get("/api/foods/search", params={"q": alias_key})
+        assert res.status_code == 200, f"Alias failed for {alias_key!r}: {res.text}"
+        assert isinstance(res.json(), list)
