@@ -202,6 +202,160 @@ def test_goals_get_and_put(client: TestClient, auth_client) -> None:
     assert fetched.json()["calories_kcal"] == 2400.0
 
 
+def test_carb_settings_defaults_update_preserve_and_compute(
+    client: TestClient,
+    db_session: Session,
+    auth_client,
+) -> None:
+    from app.models.user import UserCarbSettings
+    from app.routers.goals import compute_net_carbs
+
+    auth_client(email="netcarbs@example.com", display_name="Net Carb User")
+
+    initial = client.get("/api/goals").json()
+    assert initial["carb_mode"] == "total"
+    assert initial["exclude_fiber"] is True
+    assert initial["exclude_sugar_alcohols"] is True
+    assert initial["exclude_allulose"] is True
+    assert initial["exclude_fructose"] is False
+
+    # Update carb_mode and all 4 toggles
+    updated = client.put(
+        "/api/goals",
+        json={
+            "calories_kcal": 1800,
+            "protein_g": 140,
+            "carbs_g": 30,
+            "fat_g": 120,
+            "fiber_g": 25,
+            "sodium_mg": 2300,
+            "sugar_g": 10,
+            "carb_mode": "net",
+            "exclude_fiber": True,
+            "exclude_sugar_alcohols": False,
+            "exclude_allulose": True,
+            "exclude_fructose": True,
+        },
+    )
+    assert updated.status_code == 200, updated.text
+    updated_data = updated.json()
+    assert updated_data["carb_mode"] == "net"
+    assert updated_data["exclude_fiber"] is True
+    assert updated_data["exclude_sugar_alcohols"] is False
+    assert updated_data["exclude_allulose"] is True
+    assert updated_data["exclude_fructose"] is True
+
+    # Omitting carb fields preserves existing carb settings
+    preserved = client.put(
+        "/api/goals",
+        json={
+            "calories_kcal": 1900,
+            "protein_g": 145,
+            "carbs_g": 35,
+            "fat_g": 125,
+            "fiber_g": 26,
+            "sodium_mg": 2200,
+            "sugar_g": 12,
+        },
+    )
+    assert preserved.status_code == 200, preserved.text
+    preserved_data = preserved.json()
+    assert preserved_data["calories_kcal"] == 1900.0
+    assert preserved_data["carb_mode"] == "net"
+    assert preserved_data["exclude_fiber"] is True
+    assert preserved_data["exclude_sugar_alcohols"] is False
+    assert preserved_data["exclude_allulose"] is True
+    assert preserved_data["exclude_fructose"] is True
+
+    # compute_net_carbs math and zero clamping
+    settings_row = UserCarbSettings(
+        user_id=1,
+        carb_mode="net",
+        exclude_fiber=True,
+        exclude_sugar_alcohols=True,
+        exclude_allulose=True,
+        exclude_fructose=False,
+    )
+    assert compute_net_carbs(30.0, 8.0, 5.0, 4.0, 3.0, settings_row) == 13.0
+
+    settings_row.exclude_fructose = True
+    assert compute_net_carbs(30.0, 8.0, 5.0, 4.0, 3.0, settings_row) == 10.0
+
+    # Negative inputs ignored and excess subtractions clamped to 0
+    assert compute_net_carbs(10.0, 8.0, 5.0, 4.0, None, settings_row) == 0.0
+    assert compute_net_carbs(10.0, -2.0, None, 3.5, -1.0, settings_row) == 6.5
+
+    # Invalid carb_mode rejected
+    bad = client.put(
+        "/api/goals",
+        json={
+            "calories_kcal": 1900,
+            "protein_g": 145,
+            "carbs_g": 35,
+            "fat_g": 125,
+            "fiber_g": 26,
+            "sodium_mg": 2200,
+            "sugar_g": 12,
+            "carb_mode": "invalid",
+        },
+    )
+    assert bad.status_code == 422
+
+
+def test_alembic_0003_user_carb_settings_round_trip(tmp_path) -> None:
+    from pathlib import Path
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import inspect
+    from app.database import create_engine_for_path
+
+    db_path = tmp_path / "alembic_carb_settings.db"
+    backend_dir = Path(__file__).resolve().parents[1]
+    alembic_cfg = Config(str(backend_dir / "alembic.ini"))
+    alembic_cfg.set_main_option("script_location", str(backend_dir / "alembic"))
+    alembic_cfg.set_main_option("sqlalchemy.url", f"sqlite:///{db_path.as_posix()}")
+
+    command.upgrade(alembic_cfg, "0002_user_shares")
+    engine = create_engine_for_path(db_path)
+    try:
+        assert "user_carb_settings" not in inspect(engine).get_table_names()
+
+        command.upgrade(alembic_cfg, "0003_user_carb_settings")
+        assert "user_carb_settings" in inspect(engine).get_table_names()
+        indexes = {
+            idx["name"] for idx in inspect(engine).get_indexes("user_carb_settings")
+        }
+        assert "ix_user_carb_settings_user_id" in indexes
+
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO users (email, display_name, password_hash, is_admin, unit_system, created_at) "
+                    "VALUES ('carb@example.com', 'Carb', 'hash', 0, 'imperial', '2026-01-01T00:00:00Z')"
+                )
+            )
+            uid = conn.execute(text("SELECT id FROM users")).scalar_one()
+            try:
+                conn.execute(
+                    text(
+                        "INSERT INTO user_carb_settings (user_id, carb_mode) VALUES (:uid, 'keto')"
+                    ),
+                    {"uid": uid},
+                )
+            except Exception:
+                pass
+            else:
+                raise AssertionError("carb_mode check constraint did not fire")
+
+        command.downgrade(alembic_cfg, "0002_user_shares")
+        assert "user_carb_settings" not in inspect(engine).get_table_names()
+
+        command.upgrade(alembic_cfg, "0003_user_carb_settings")
+        assert "user_carb_settings" in inspect(engine).get_table_names()
+    finally:
+        engine.dispose()
+
+
 def test_cookie_secure_flag_http_vs_https(
     db_session: Session,
     monkeypatch,

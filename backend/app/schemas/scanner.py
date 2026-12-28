@@ -26,6 +26,7 @@ class NutrientAmountOut(BaseModel):
 class FoodDetail(BaseModel):
     id: int
     owner_user_id: int | None = None
+    owner_name: str | None = None
     source: str
     name: str
     brand: str | None = None

@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 from datetime import date
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+CarbMode = Literal["total", "net"]
 
 
 class UserGoalUpsert(BaseModel):
@@ -14,6 +17,11 @@ class UserGoalUpsert(BaseModel):
     fiber_g: float = Field(default=28.0, ge=0)
     sodium_mg: float = Field(default=2300.0, ge=0)
     sugar_g: float = Field(default=50.0, ge=0)
+    carb_mode: CarbMode | None = None
+    exclude_fiber: bool | None = None
+    exclude_sugar_alcohols: bool | None = None
+    exclude_allulose: bool | None = None
+    exclude_fructose: bool | None = None
 
 
 class UserGoalOut(BaseModel):
@@ -28,3 +36,8 @@ class UserGoalOut(BaseModel):
     fiber_g: float
     sodium_mg: float
     sugar_g: float
+    carb_mode: CarbMode = "total"
+    exclude_fiber: bool = True
+    exclude_sugar_alcohols: bool = True
+    exclude_allulose: bool = True
+    exclude_fructose: bool = False

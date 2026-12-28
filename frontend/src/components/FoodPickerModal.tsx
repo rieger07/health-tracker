@@ -1,9 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { AlertCircle, ArrowLeft, Loader2, Plus, Search, X } from 'lucide-react';
-import { ApiError, fetchFood, searchFoods } from '../api/client';
-import type { FoodDetail, FoodSummary, UnitType } from '../api/types';
+import { AlertCircle, ArrowLeft, Loader2, PenLine, Plus, Search, X } from 'lucide-react';
+import { ApiError, fetchFood, fetchGoals, searchFoods } from '../api/client';
+import type { FoodDetail, FoodSummary, UnitType, UserGoals } from '../api/types';
+import { useAuth } from '../context/AuthContext';
 import {
+  computeNetCarbs,
   computeScaledMacros,
   formatEntryUnitLabel,
   resolveBasisFactor,
@@ -31,6 +35,21 @@ export interface FoodPickerModalProps {
   onSelect: (selection: FoodPickerSelection) => void | Promise<void>;
 }
 
+type SourceGroupFilter = 'mine' | 'shared' | 'usda' | 'packaged' | null;
+
+const PAGE_SIZE = 25;
+
+const SOURCE_FILTERS: Array<{ value: SourceGroupFilter; label: string }> = [
+  { value: null, label: 'All' },
+  { value: 'mine', label: 'My Foods & Recipes' },
+  { value: 'shared', label: 'Shared' },
+  { value: 'usda', label: 'USDA' },
+  { value: 'packaged', label: 'Packaged' },
+];
+
+const COOKED_RE = /\b(?:cooked|roasted|baked|grilled|broiled|boiled|steamed|braised|pan-fried)\b/i;
+const RAW_RE = /\b(?:raw|uncooked)\b/i;
+
 function formatMacro(val: number): string {
   return val >= 100 ? Math.round(val).toString() : val.toFixed(1).replace(/\.0$/, '');
 }
@@ -48,6 +67,83 @@ function foodBasisSummary(food: FoodSummary): string {
   return food.basis_amount === 1 ? '1 serving' : `${food.basis_amount} servings`;
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function highlightQueryTokens(text: string, rawQuery: string): ReactNode {
+  const tokens = Array.from(
+    new Set(rawQuery.toLowerCase().match(/[a-z0-9]+/g) ?? []),
+  ).sort((a, b) => b.length - a.length);
+
+  if (tokens.length === 0) {
+    return text;
+  }
+
+  const effectiveTokens =
+    tokens.length > 1 ? tokens.filter((token) => token.length >= 2) : tokens;
+  if (effectiveTokens.length === 0) {
+    return text;
+  }
+
+  const pattern = new RegExp(`(${effectiveTokens.map(escapeRegExp).join('|')})`, 'gi');
+  const parts = text.split(pattern);
+
+  return parts.map((part, idx) => {
+    if (idx % 2 === 1) {
+      return (
+        <mark
+          key={idx}
+          className="rounded-xs bg-emerald-100 px-0.5 text-emerald-950 dark:bg-emerald-900/60 dark:text-emerald-200"
+        >
+          {part}
+        </mark>
+      );
+    }
+    return part;
+  });
+}
+
+function prepChipsForName(name: string): Array<{ label: string; className: string }> {
+  const chips: Array<{ label: string; className: string }> = [];
+  if (COOKED_RE.test(name)) {
+    chips.push({
+      label: 'Cooked',
+      className:
+        'border-emerald-200 bg-emerald-50/80 text-emerald-700 dark:border-emerald-800/60 dark:bg-emerald-950/50 dark:text-emerald-300',
+    });
+  }
+  if (RAW_RE.test(name)) {
+    chips.push({
+      label: 'Raw',
+      className:
+        'border-amber-200 bg-amber-50/80 text-amber-700 dark:border-amber-800/60 dark:bg-amber-950/50 dark:text-amber-300',
+    });
+  }
+  return chips;
+}
+
+interface SearchState {
+  q: string;
+  sourceGroup: SourceGroupFilter;
+  offset: number;
+}
+
+interface AccumulatedResults {
+  key: string;
+  items: FoodSummary[];
+  hasMore: boolean;
+  lastOffset: number;
+}
+
+const INITIAL_SEARCH: SearchState = { q: '', sourceGroup: null, offset: 0 };
+const EMPTY_RESULTS: AccumulatedResults = {
+  key: '|all',
+  items: [],
+  hasMore: false,
+  lastOffset: -1,
+};
+
 export function FoodPickerModal({
   isOpen,
   onClose,
@@ -56,10 +152,16 @@ export function FoodPickerModal({
   onSelect,
 }: FoodPickerModalProps) {
   const queryClient = useQueryClient();
+  const navigate = useNavigate();
+  const { user } = useAuth();
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   const [query, setQuery] = useState('');
-  const [debouncedQuery, setDebouncedQuery] = useState('');
+  const [searchState, setSearchState] = useState<SearchState>(INITIAL_SEARCH);
+  const [results, setResults] = useState<AccumulatedResults>(EMPTY_RESULTS);
+  const [activeIndex, setActiveIndex] = useState(0);
+
   const [selectedFoodId, setSelectedFoodId] = useState<number | null>(null);
   const [selectedFoodDetail, setSelectedFoodDetail] = useState<FoodDetail | null>(null);
   const [quantity, setQuantity] = useState<number>(1);
@@ -68,17 +170,30 @@ export function FoodPickerModal({
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
+  const debouncedQuery = searchState.q;
+  const sourceGroup = searchState.sourceGroup;
+  const filterKey = `${searchState.q}|${searchState.sourceGroup ?? 'all'}`;
+
   useEffect(() => {
+    if (!isOpen) return;
+    const trimmed = query.trim();
+    if (trimmed === searchState.q) return;
     const timer = window.setTimeout(() => {
-      setDebouncedQuery(query.trim());
+      setSearchState((prev) => {
+        if (prev.q === trimmed) return prev;
+        return { q: trimmed, sourceGroup: prev.sourceGroup, offset: 0 };
+      });
+      setActiveIndex(0);
     }, 250);
     return () => window.clearTimeout(timer);
-  }, [query]);
+  }, [isOpen, query, searchState.q]);
 
   useEffect(() => {
     if (!isOpen) return;
     setQuery('');
-    setDebouncedQuery('');
+    setSearchState(INITIAL_SEARCH);
+    setResults(EMPTY_RESULTS);
+    setActiveIndex(0);
     setSelectedFoodId(null);
     setSelectedFoodDetail(null);
     setQuantity(1);
@@ -105,11 +220,75 @@ export function FoodPickerModal({
   }, [isOpen, customModalOpen, onClose]);
 
   const searchQuery = useQuery<FoodSummary[]>({
-    queryKey: ['food-search', debouncedQuery],
-    queryFn: () => searchFoods({ q: debouncedQuery || undefined, limit: 25 }),
+    queryKey: ['food-search', searchState.q, searchState.sourceGroup ?? 'all', searchState.offset],
+    queryFn: () =>
+      searchFoods({
+        q: searchState.q || undefined,
+        source_group: searchState.sourceGroup ?? undefined,
+        limit: PAGE_SIZE,
+        offset: searchState.offset,
+      }),
     enabled: isOpen && selectedFoodId === null,
     staleTime: 15_000,
   });
+
+  useEffect(() => {
+    const page = searchQuery.data;
+    if (!page || !isOpen || selectedFoodId !== null) return;
+
+    setResults((prev) => {
+      if (searchState.offset === 0) {
+        return {
+          key: filterKey,
+          items: page,
+          hasMore: page.length === PAGE_SIZE,
+          lastOffset: 0,
+        };
+      }
+      if (prev.key !== filterKey || prev.lastOffset === searchState.offset) {
+        return prev;
+      }
+      const seen = new Set(prev.items.map((item) => item.id));
+      const appended = page.filter((item) => !seen.has(item.id));
+      return {
+        key: filterKey,
+        items: [...prev.items, ...appended],
+        hasMore: page.length === PAGE_SIZE,
+        lastOffset: searchState.offset,
+      };
+    });
+  }, [searchQuery.data, isOpen, selectedFoodId, filterKey, searchState.offset]);
+
+  const visibleItems = results.key === filterKey ? results.items : [];
+  const hasMore = results.key === filterKey ? results.hasMore : false;
+  const isInitialLoading = results.key !== filterKey && searchQuery.isPending;
+  const isLoadingMore =
+    results.key === filterKey && searchState.offset > 0 && searchQuery.isFetching;
+
+  useEffect(() => {
+    if (visibleItems.length === 0) {
+      if (activeIndex !== 0) setActiveIndex(0);
+      return;
+    }
+    if (activeIndex >= visibleItems.length) {
+      setActiveIndex(visibleItems.length - 1);
+    }
+  }, [visibleItems.length, activeIndex]);
+
+  useEffect(() => {
+    if (!isOpen || selectedFoodId !== null || visibleItems.length === 0) return;
+    itemRefs.current[activeIndex]?.scrollIntoView({ block: 'nearest' });
+  }, [activeIndex, isOpen, selectedFoodId, visibleItems.length]);
+
+  const goalsQuery = useQuery<UserGoals>({
+    queryKey: ['goals'],
+    queryFn: fetchGoals,
+    enabled: isOpen,
+    staleTime: 60_000,
+  });
+
+  const goals = goalsQuery.data;
+  const isNetCarbs = goals?.carb_mode === 'net';
 
   const detailQuery = useQuery<FoodDetail>({
     queryKey: ['food-detail', selectedFoodId],
@@ -118,7 +297,8 @@ export function FoodPickerModal({
     staleTime: 60_000,
   });
 
-  const activeFood = selectedFoodDetail ?? (selectedFoodId !== null ? detailQuery.data ?? null : null);
+  const activeFood =
+    selectedFoodDetail ?? (selectedFoodId !== null ? detailQuery.data ?? null : null);
 
   const unitOptions = useMemo(() => {
     return activeFood ? unitOptionsForFood(activeFood) : [];
@@ -154,12 +334,47 @@ export function FoodPickerModal({
     return null;
   }
 
+  const handleSourceGroupChange = (nextGroup: SourceGroupFilter) => {
+    setSearchState((prev) => {
+      if (prev.sourceGroup === nextGroup) return prev;
+      return { q: prev.q, sourceGroup: nextGroup, offset: 0 };
+    });
+    setActiveIndex(0);
+    searchInputRef.current?.focus();
+  };
+
+  const handleLoadMore = () => {
+    if (isLoadingMore || !hasMore) return;
+    setSearchState((prev) => ({
+      ...prev,
+      offset: prev.offset + PAGE_SIZE,
+    }));
+  };
+
   const handleSelectSummary = (summary: FoodSummary) => {
     setSelectedFoodDetail(null);
     setSelectedFoodId(summary.id);
     setQuantity(1);
     setUnitKey('');
     setSubmitError(null);
+  };
+
+  const handleSearchKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (visibleItems.length === 0) return;
+
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setActiveIndex((prev) => (prev + 1 < visibleItems.length ? prev + 1 : 0));
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setActiveIndex((prev) => (prev - 1 >= 0 ? prev - 1 : visibleItems.length - 1));
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      const target = visibleItems[activeIndex] ?? visibleItems[0];
+      if (target) {
+        handleSelectSummary(target);
+      }
+    }
   };
 
   const handleBackToSearch = () => {
@@ -183,7 +398,7 @@ export function FoodPickerModal({
   };
 
   const handleConfirm = async () => {
-    if (!activeFood || !activeUnit || quantity <= 0) return;
+    if (!activeFood || !activeUnit || quantity <= 0 || submitting) return;
     setSubmitting(true);
     setSubmitError(null);
     try {
@@ -209,6 +424,15 @@ export function FoodPickerModal({
     }
   };
 
+  const handleQuantityKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.key === 'Enter' && e.target instanceof HTMLInputElement) {
+      e.preventDefault();
+      void handleConfirm();
+    }
+  };
+
+  const activeSourceLabel = SOURCE_FILTERS.find((f) => f.value === sourceGroup)?.label;
+
   return (
     <>
       <div
@@ -220,7 +444,7 @@ export function FoodPickerModal({
           if (e.target === e.currentTarget) onClose();
         }}
       >
-        <div className="flex max-h-[90vh] w-full flex-col overflow-hidden rounded-t-xl border border-zinc-200 bg-white shadow-xl dark:border-zinc-800 dark:bg-zinc-900 sm:max-w-lg sm:rounded-lg">
+        <div className="flex max-h-[90vh] w-full flex-col overflow-hidden rounded-t-xl border border-zinc-200 bg-white shadow-xl dark:border-zinc-800 dark:bg-zinc-900 sm:max-w-2xl sm:rounded-lg">
           {/* Header */}
           <div className="flex items-center justify-between gap-2 border-b border-zinc-200 px-4 py-3.5 dark:border-zinc-800">
             <div className="flex min-w-0 items-center gap-2">
@@ -236,7 +460,7 @@ export function FoodPickerModal({
               )}
               <h2
                 id="food-picker-title"
-                className="truncate text-base font-semibold text-zinc-900 dark:text-zinc-100"
+                className="line-clamp-2 break-words text-base font-semibold leading-snug text-zinc-900 dark:text-zinc-100"
               >
                 {selectedFoodId !== null && activeFood ? activeFood.name : title}
               </h2>
@@ -246,7 +470,7 @@ export function FoodPickerModal({
               type="button"
               onClick={onClose}
               aria-label="Close food picker"
-              className="rounded-md p-1 text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+              className="shrink-0 rounded-md p-1 text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
             >
               <X className="h-5 w-5" />
             </button>
@@ -263,18 +487,58 @@ export function FoodPickerModal({
                     type="search"
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
+                    onKeyDown={handleSearchKeyDown}
                     placeholder="Search foods, brands, or recipes…"
+                    aria-label="Search foods"
                     className="w-full rounded-md border border-zinc-300 bg-white py-2 pr-3 pl-9 text-sm text-zinc-900 placeholder:text-zinc-400 focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/20 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100 dark:placeholder:text-zinc-600 dark:focus:border-emerald-500"
                   />
                 </div>
+
+                {/* Source Group Filter Pills */}
+                <div
+                  className="flex flex-wrap items-center gap-1.5"
+                  role="group"
+                  aria-label="Filter foods by source"
+                >
+                  {SOURCE_FILTERS.map((filter) => {
+                    const isActive = sourceGroup === filter.value;
+                    return (
+                      <button
+                        key={filter.label}
+                        type="button"
+                        aria-pressed={isActive}
+                        onClick={() => handleSourceGroupChange(filter.value)}
+                        className={[
+                          'rounded-full border px-2.5 py-1 text-xs font-medium transition-colors',
+                          isActive
+                            ? 'border-emerald-600 bg-emerald-600 text-white dark:border-emerald-500 dark:bg-emerald-600'
+                            : 'border-zinc-200 bg-zinc-50 text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100',
+                        ].join(' ')}
+                      >
+                        {filter.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
-                    {debouncedQuery ? `Results for "${debouncedQuery}"` : 'Recent foods'}
+                    {debouncedQuery
+                      ? `Results for "${debouncedQuery}"`
+                      : sourceGroup
+                        ? `${activeSourceLabel} foods`
+                        : 'Recent foods'}
+                    {visibleItems.length > 0 && (
+                      <span className="tabular-nums ml-1.5 text-zinc-400 dark:text-zinc-500">
+                        ({visibleItems.length}
+                        {hasMore ? '+' : ''})
+                      </span>
+                    )}
                   </span>
                   <button
                     type="button"
                     onClick={() => setCustomModalOpen(true)}
-                    className="inline-flex items-center gap-1 rounded-md border border-emerald-600/30 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-800 transition-colors hover:bg-emerald-100 dark:border-emerald-500/30 dark:bg-emerald-950/60 dark:text-emerald-300 dark:hover:bg-emerald-950"
+                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-emerald-600/30 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-800 transition-colors hover:bg-emerald-100 dark:border-emerald-500/30 dark:bg-emerald-950/60 dark:text-emerald-300 dark:hover:bg-emerald-950"
                   >
                     <Plus className="h-3.5 w-3.5" />
                     <span>Create Custom Food</span>
@@ -282,65 +546,133 @@ export function FoodPickerModal({
                 </div>
               </div>
 
-              <div className="min-h-[260px] flex-1 overflow-y-auto">
-                {searchQuery.isPending ? (
+              <div className="min-h-[280px] flex-1 overflow-y-auto">
+                {isInitialLoading ? (
                   <div className="flex items-center justify-center gap-2 py-12 text-sm text-zinc-500 dark:text-zinc-400">
                     <Loader2 className="h-4 w-4 animate-spin text-emerald-600" />
                     <span>Searching foods…</span>
                   </div>
-                ) : searchQuery.isError ? (
+                ) : searchQuery.isError && visibleItems.length === 0 ? (
                   <div className="m-4 flex items-start gap-2 rounded-md border border-red-200 bg-red-50 px-3 py-2.5 text-xs text-red-800 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300">
                     <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
                     <span>Could not load foods. Please try again.</span>
                   </div>
-                ) : (searchQuery.data ?? []).length === 0 ? (
-                  <div className="px-4 py-12 text-center">
+                ) : visibleItems.length === 0 ? (
+                  <div className="flex flex-col items-center gap-3 px-4 py-12 text-center">
                     <p className="text-sm text-zinc-600 dark:text-zinc-300">
                       {debouncedQuery
-                        ? 'No matching foods found.'
-                        : 'No recent foods yet. Search above or create a custom food.'}
+                        ? `No matching foods found for "${debouncedQuery}".`
+                        : sourceGroup
+                          ? `No foods found in ${activeSourceLabel}.`
+                          : 'No recent foods yet. Search above or create a custom food.'}
                     </p>
+                    {debouncedQuery && (
+                      <button
+                        type="button"
+                        onClick={() => setCustomModalOpen(true)}
+                        className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3.5 py-2 text-sm font-medium text-white transition-colors hover:bg-emerald-700"
+                      >
+                        <Plus className="h-4 w-4" />
+                        <span>Create &quot;{debouncedQuery}&quot; as Custom Food</span>
+                      </button>
+                    )}
                   </div>
                 ) : (
-                  <ul className="divide-y divide-zinc-200 dark:divide-zinc-800">
-                    {(searchQuery.data ?? []).map((food) => {
-                      const badge = sourceBadgeMeta(food.source);
-                      return (
-                        <li key={food.id}>
-                          <button
-                            type="button"
-                            onClick={() => handleSelectSummary(food)}
-                            className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left transition-colors hover:bg-zinc-50 dark:hover:bg-zinc-800/60"
-                          >
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-2">
-                                <span className="truncate text-sm font-medium text-zinc-900 dark:text-zinc-100">
-                                  {food.name}
-                                </span>
-                                <span
-                                  className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${badge.className}`}
-                                >
-                                  {badge.label}
-                                </span>
+                  <>
+                    <ul
+                      className="divide-y divide-zinc-200 dark:divide-zinc-800"
+                      role="listbox"
+                      aria-label="Food search results"
+                    >
+                      {visibleItems.map((food, index) => {
+                        const badge = sourceBadgeMeta(food.source);
+                        const prepChips = prepChipsForName(food.name);
+                        const isHighlighted = index === activeIndex;
+                        const metaParts = [food.brand, food.category, foodBasisSummary(food)].filter(
+                          Boolean,
+                        );
+
+                        return (
+                          <li key={food.id} role="option" aria-selected={isHighlighted}>
+                            <button
+                              ref={(el) => {
+                                itemRefs.current[index] = el;
+                              }}
+                              type="button"
+                              onMouseEnter={() => setActiveIndex(index)}
+                              onClick={() => handleSelectSummary(food)}
+                              className={[
+                                'flex w-full items-start justify-between gap-3 px-4 py-3 text-left transition-colors',
+                                isHighlighted
+                                  ? 'bg-emerald-50/70 dark:bg-emerald-950/30'
+                                  : 'hover:bg-zinc-50 dark:hover:bg-zinc-800/60',
+                              ].join(' ')}
+                            >
+                              <div className="min-w-0 flex-1 space-y-1">
+                                <p className="line-clamp-2 break-words text-sm font-medium leading-snug text-zinc-900 dark:text-zinc-100">
+                                  {highlightQueryTokens(food.name, debouncedQuery)}
+                                </p>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span
+                                    className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${badge.className}`}
+                                  >
+                                    {badge.label}
+                                  </span>
+                                  {food.owner_name && food.owner_user_id !== user?.id && (
+                                    <span className="shrink-0 rounded border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700 dark:border-indigo-800/70 dark:bg-indigo-950/60 dark:text-indigo-300">
+                                      Shared · {food.owner_name}
+                                    </span>
+                                  )}
+                                  {prepChips.map((chip) => (
+                                    <span
+                                      key={chip.label}
+                                      className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-medium ${chip.className}`}
+                                    >
+                                      {chip.label}
+                                    </span>
+                                  ))}
+                                  <span className="truncate text-xs text-zinc-500 dark:text-zinc-400">
+                                    {metaParts.join(' · ')}
+                                  </span>
+                                </div>
                               </div>
-                              <p className="truncate text-xs text-zinc-500 dark:text-zinc-400">
-                                {[food.brand, foodBasisSummary(food)].filter(Boolean).join(' · ')}
-                              </p>
-                            </div>
-                            <div className="tabular-nums shrink-0 text-right">
-                              <p className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-                                {Math.round(food.calories_kcal)} kcal
-                              </p>
-                              <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                                P {formatMacro(food.protein_g)} · C {formatMacro(food.carbs_g)} · F{' '}
-                                {formatMacro(food.fat_g)}
-                              </p>
-                            </div>
-                          </button>
-                        </li>
-                      );
-                    })}
-                  </ul>
+
+                              <div className="tabular-nums shrink-0 text-right">
+                                <p className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                                  {Math.round(food.calories_kcal)} kcal
+                                </p>
+                                <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                                  P {formatMacro(food.protein_g)} · C {formatMacro(food.carbs_g)} ·
+                                  F {formatMacro(food.fat_g)}
+                                </p>
+                              </div>
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+
+                    {searchQuery.isError && visibleItems.length > 0 && (
+                      <div className="mx-4 my-2 flex items-start gap-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300">
+                        <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                        <span>Could not load more results. Please try again.</span>
+                      </div>
+                    )}
+
+                    {hasMore && (
+                      <div className="border-t border-zinc-200 px-4 py-3 dark:border-zinc-800">
+                        <button
+                          type="button"
+                          onClick={handleLoadMore}
+                          disabled={isLoadingMore}
+                          className="flex w-full items-center justify-center gap-2 rounded-md border border-zinc-300 bg-white px-3 py-2 text-xs font-medium text-zinc-700 transition-colors hover:bg-zinc-50 disabled:cursor-not-allowed disabled:opacity-60 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                        >
+                          {isLoadingMore && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                          <span>{isLoadingMore ? 'Loading…' : 'Load more results'}</span>
+                        </button>
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
             </>
@@ -371,9 +703,27 @@ export function FoodPickerModal({
                           </span>
                         );
                       })()}
+                      {activeFood.owner_name && activeFood.owner_user_id !== user?.id && (
+                        <span className="rounded border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700 dark:border-indigo-800/70 dark:bg-indigo-950/60 dark:text-indigo-300">
+                          Shared · {activeFood.owner_name}
+                        </span>
+                      )}
+                      {prepChipsForName(activeFood.name).map((chip) => (
+                        <span
+                          key={chip.label}
+                          className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${chip.className}`}
+                        >
+                          {chip.label}
+                        </span>
+                      ))}
                       {activeFood.brand && (
                         <span className="text-xs text-zinc-500 dark:text-zinc-400">
                           {activeFood.brand}
+                        </span>
+                      )}
+                      {activeFood.category && (
+                        <span className="text-xs text-zinc-500 dark:text-zinc-400">
+                          {activeFood.category}
                         </span>
                       )}
                       <span className="text-xs text-zinc-400 dark:text-zinc-500">
@@ -392,7 +742,7 @@ export function FoodPickerModal({
                     )}
 
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                      <div>
+                      <div onKeyDown={handleQuantityKeyDown}>
                         <label
                           htmlFor="picker-quantity"
                           className="mb-1 block text-xs font-medium uppercase tracking-wide text-zinc-600 dark:text-zinc-400"
@@ -454,10 +804,22 @@ export function FoodPickerModal({
                             </p>
                           </div>
                           <div className="rounded-md border border-zinc-200 bg-white px-2 py-2 dark:border-zinc-800 dark:bg-zinc-900">
-                            <p className="text-[11px] text-zinc-500 dark:text-zinc-400">Carbs</p>
-                            <p className="tabular-nums text-sm font-semibold text-sky-700 dark:text-sky-400">
-                              {formatMacro(previewMacros.carbs_g)} g
+                            <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                              {isNetCarbs ? 'Net Carbs' : 'Carbs'}
                             </p>
+                            <p className="tabular-nums text-sm font-semibold text-sky-700 dark:text-sky-400">
+                              {formatMacro(
+                                isNetCarbs
+                                  ? computeNetCarbs(previewMacros.carbs_g, previewMacros, goals)
+                                  : previewMacros.carbs_g,
+                              )}{' '}
+                              g
+                            </p>
+                            {isNetCarbs && (
+                              <p className="tabular-nums text-[10px] text-zinc-400 dark:text-zinc-500">
+                                Total: {formatMacro(previewMacros.carbs_g)} g
+                              </p>
+                            )}
                           </div>
                           <div className="rounded-md border border-zinc-200 bg-white px-2 py-2 dark:border-zinc-800 dark:bg-zinc-900">
                             <p className="text-[11px] text-zinc-500 dark:text-zinc-400">Fat</p>
@@ -477,14 +839,30 @@ export function FoodPickerModal({
                 ) : null}
               </div>
 
-              <div className="flex items-center justify-between gap-2 border-t border-zinc-200 bg-zinc-50 px-4 py-3 dark:border-zinc-800 dark:bg-zinc-950/60">
-                <button
-                  type="button"
-                  onClick={handleBackToSearch}
-                  className="rounded-md border border-zinc-300 bg-white px-3 py-2 text-sm font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800"
-                >
-                  Back
-                </button>
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-200 bg-zinc-50 px-4 py-3 dark:border-zinc-800 dark:bg-zinc-950/60">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleBackToSearch}
+                    className="rounded-md border border-zinc-300 bg-white px-3 py-2 text-sm font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                  >
+                    Back
+                  </button>
+                  {activeFood && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const foodId = activeFood.id;
+                        onClose();
+                        navigate(`/scan?foodId=${foodId}`);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-zinc-300 bg-white px-3 py-2 text-sm font-medium text-zinc-700 transition-colors hover:bg-zinc-50 hover:text-zinc-900 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+                    >
+                      <PenLine className="h-3.5 w-3.5" />
+                      <span>Edit / Scan Label</span>
+                    </button>
+                  )}
+                </div>
                 <button
                   type="button"
                   onClick={() => void handleConfirm()}
@@ -504,6 +882,7 @@ export function FoodPickerModal({
         isOpen={customModalOpen}
         onClose={() => setCustomModalOpen(false)}
         onCreated={handleCustomFoodCreated}
+        initialName={debouncedQuery}
       />
     </>
   );

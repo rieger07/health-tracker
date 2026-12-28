@@ -14,6 +14,8 @@ export interface User {
   created_at: string;
 }
 
+export type CarbMode = 'total' | 'net';
+
 export interface UserGoals {
   id?: number;
   effective_from?: string;
@@ -24,6 +26,11 @@ export interface UserGoals {
   fiber_g: number;
   sodium_mg: number;
   sugar_g: number;
+  carb_mode?: CarbMode;
+  exclude_fiber?: boolean;
+  exclude_sugar_alcohols?: boolean;
+  exclude_allulose?: boolean;
+  exclude_fructose?: boolean;
 }
 
 export type FoodSource =
@@ -59,6 +66,7 @@ export interface NutrientAmount {
 export interface FoodSummary {
   id: number;
   owner_user_id: number | null;
+  owner_name?: string | null;
   source: FoodSource;
   name: string;
   brand: string | null;
@@ -196,6 +204,9 @@ export interface RecipeIngredientOut {
 export interface RecipeSummary {
   id: number;
   food_id: number;
+  owner_user_id?: number;
+  owner_name?: string | null;
+  is_owner?: boolean;
   name: string;
   servings_yield: number;
   total_cooked_weight_g: number | null;
@@ -237,6 +248,7 @@ export interface FoodLogEntry {
   calories_kcal: number;
   protein_g: number;
   carbs_g: number;
+  net_carbs_g: number;
   fat_g: number;
   fiber_g: number | null;
   sugar_g: number | null;
@@ -284,9 +296,13 @@ export interface DailyDiaryOut {
     calories_kcal: number;
     protein_g: number;
     carbs_g: number;
+    net_carbs_g: number;
     fat_g: number;
     fiber_g: number;
     sugar_g: number;
+    sugar_alcohols_g: number;
+    allulose_g: number;
+    fructose_g: number;
     added_sugar_g: number;
     saturated_fat_g: number;
     trans_fat_g: number;
@@ -303,6 +319,7 @@ export interface DailySummaryPoint {
   calories_kcal: number;
   protein_g: number;
   carbs_g: number;
+  net_carbs_g: number;
   fat_g: number;
   fiber_g: number;
   entry_count: number;
@@ -360,4 +377,21 @@ export interface UpdateProfileInput {
 export interface ChangePasswordInput {
   current_password: string;
   new_password: string;
+}
+
+export interface SharingUser {
+  id: number;
+  display_name: string;
+  email: string;
+  sharing_with_them: boolean;
+  shared_with_me: boolean;
+}
+
+export interface SharingListOut {
+  users: SharingUser[];
+}
+
+export interface ShareToggleOut {
+  target_user_id: number;
+  enabled: boolean;
 }

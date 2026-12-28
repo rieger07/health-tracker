@@ -12,7 +12,8 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.database import sync_food_fts
 from app.models.food import Food, FoodNutrient, FoodPortion
-from app.models.user import User
+from app.models.user import User, UserShare
+from app.services.auth import create_access_token
 from app.services.barcode import normalize_barcode_candidates
 from app.services.gemini_label import MAX_IMAGE_BYTES
 from app.services.nutrients import seed_canonical_nutrients
@@ -123,6 +124,117 @@ def test_barcode_cache_hit_user_owned_overrides_global(
     assert payload["source"] == "custom"
     assert payload["food"]["name"] == "My Corrected Granola"
     assert payload["food"]["owner_user_id"] == user.id
+    assert payload["food"]["owner_name"] is None
+
+
+def test_barcode_shared_override_priority_and_owner_name(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    # Register Alice (first user, admin) and log in via cookie token.
+    alice_res = client.post(
+        "/api/auth/register",
+        json={
+            "email": "alice@example.com",
+            "display_name": "Alice",
+            "password": "strongpassword123",
+        },
+    )
+    assert alice_res.status_code == 201, alice_res.text
+    alice = db_session.query(User).filter(User.email == "alice@example.com").one()
+
+    # Create Bob directly since registration closes after first user by default.
+    from app.services.auth import hash_password
+
+    bob = User(
+        email="bob@example.com",
+        display_name="Bob",
+        password_hash=hash_password("strongpassword123"),
+        is_admin=False,
+        unit_system="imperial",
+    )
+    db_session.add(bob)
+    db_session.commit()
+    db_session.refresh(bob)
+
+    # Seed global OFF product and Alice's label-updated override.
+    _create_global_off_food(db_session, barcode="0012345678905", name="Global Granola")
+
+    alice_food = Food(
+        owner_user_id=alice.id,
+        source="gemini_label",
+        name="Alice Updated Granola",
+        brand="Summit",
+        barcode="012345678905",
+        basis_unit="g",
+        basis_amount=100.0,
+        calories_kcal=420.0,
+        protein_g=12.0,
+        carbs_g=50.0,
+        fat_g=18.0,
+        is_archived=False,
+    )
+    db_session.add(alice_food)
+    db_session.flush()
+    sync_food_fts(db_session, alice_food)
+    db_session.commit()
+
+    # Authenticate client as Bob (clear Alice's session cookie first).
+    client.cookies.clear()
+    client.cookies.set(settings.COOKIE_NAME, create_access_token(bob.id))
+
+    # 1. Sharing disabled: Bob gets global OFF product.
+    no_share = client.get("/api/scanner/barcode/012345678905")
+    assert no_share.status_code == 200
+    body = no_share.json()
+    assert body["found"] is True
+    assert body["source"] == "open_food_facts"
+    assert body["food"]["name"] == "Global Granola"
+    assert body["food"]["owner_user_id"] is None
+    assert body["food"]["owner_name"] is None
+
+    # 2. Sharing enabled (Alice -> Bob): Bob gets Alice's override with owner_name="Alice".
+    share = UserShare(owner_user_id=alice.id, shared_with_user_id=bob.id)
+    db_session.add(share)
+    db_session.commit()
+
+    with_share = client.get("/api/scanner/barcode/012345678905")
+    assert with_share.status_code == 200
+    body = with_share.json()
+    assert body["found"] is True
+    assert body["source"] == "gemini_label"
+    assert body["food"]["name"] == "Alice Updated Granola"
+    assert body["food"]["owner_user_id"] == alice.id
+    assert body["food"]["owner_name"] == "Alice"
+
+    # 3. Bob adds his own override: Bob prefers his own with owner_name=None.
+    bob_food = Food(
+        owner_user_id=bob.id,
+        source="custom",
+        name="Bob Own Granola",
+        brand="Homemade",
+        barcode="012345678905",
+        basis_unit="g",
+        basis_amount=100.0,
+        calories_kcal=390.0,
+        protein_g=9.0,
+        carbs_g=52.0,
+        fat_g=14.0,
+        is_archived=False,
+    )
+    db_session.add(bob_food)
+    db_session.flush()
+    sync_food_fts(db_session, bob_food)
+    db_session.commit()
+
+    own_override = client.get("/api/scanner/barcode/012345678905")
+    assert own_override.status_code == 200
+    body = own_override.json()
+    assert body["found"] is True
+    assert body["source"] == "custom"
+    assert body["food"]["name"] == "Bob Own Granola"
+    assert body["food"]["owner_user_id"] == bob.id
+    assert body["food"]["owner_name"] is None
 
 
 def test_barcode_off_v2_fetch_conversion_portions_and_caching(
@@ -417,3 +529,112 @@ def test_label_extraction_converts_percent_dv_and_warns_on_mismatch(
     assert call_kwargs["model"] == "gemini-2.5-flash"
     assert call_kwargs["config"]["response_mime_type"] == "application/json"
     assert call_kwargs["config"]["temperature"] == 0.1
+
+
+def test_label_keto_carb_components_and_off_polyols_mapping(
+    auth_client,
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seed_canonical_nutrients(db_session)
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.setattr(settings, "GEMINI_MODEL", "gemini-2.5-flash")
+    client = auth_client(email="keto@example.com")
+
+    # Total macro kcal: 4*20 + 4*25 + 9*7 = 243 kcal (differs >25% from reported 180 kcal).
+    # Net carb kcal: 4*20 + 4*(25 - 8 - 6 - 4) + 9*7 = 171 kcal (within 5% of 180 kcal).
+    fake_json = """
+    {
+      "name": "Keto Protein Bar",
+      "brand": "LowCarbCo",
+      "barcode": "012345678912",
+      "serving_size_g": 60.0,
+      "serving_description": "1 bar (60g)",
+      "servings_per_package": 12.0,
+      "package_weight_g": 720.0,
+      "calories_kcal": 180.0,
+      "protein_g": 20.0,
+      "carbs_g": 25.0,
+      "fat_g": 7.0,
+      "fiber_g": 8.0,
+      "sugar_g": 2.0,
+      "added_sugar_g": 0.0,
+      "saturated_fat_g": 2.5,
+      "trans_fat_g": 0.0,
+      "cholesterol_mg": 5.0,
+      "sodium_mg": 180.0,
+      "micronutrients": [
+        {"key": "sugar_alcohol", "amount": 6.0, "unit": "g", "percent_dv": null},
+        {"key": "allulose", "amount": 4.0, "unit": "g", "percent_dv": null},
+        {"key": "fructose", "amount": 1.5, "unit": "g", "percent_dv": null}
+      ],
+      "warnings": []
+    }
+    """
+
+    fake_response = types.SimpleNamespace(parsed=None, text=fake_json)
+    fake_client = MagicMock()
+    fake_client.models.generate_content.return_value = fake_response
+
+    fake_genai_module = types.ModuleType("google.genai")
+    fake_genai_module.Client = MagicMock(return_value=fake_client)
+    fake_types_module = types.ModuleType("google.genai.types")
+    fake_types_module.Part = types.SimpleNamespace(
+        from_bytes=lambda *, data, mime_type: {"data_len": len(data), "mime_type": mime_type}
+    )
+    fake_types_module.GenerateContentConfig = lambda **kwargs: kwargs
+    fake_genai_module.types = fake_types_module
+    fake_google_module = types.ModuleType("google")
+    fake_google_module.genai = fake_genai_module
+
+    monkeypatch.setitem(sys.modules, "google", fake_google_module)
+    monkeypatch.setitem(sys.modules, "google.genai", fake_genai_module)
+    monkeypatch.setitem(sys.modules, "google.genai.types", fake_types_module)
+
+    response = client.post(
+        "/api/scanner/label",
+        files={"image": ("keto.png", b"\x89PNGfakepng", "image/png")},
+    )
+    assert response.status_code == 200
+    draft = response.json()
+    assert draft["micronutrients"]["sugar_alcohols"] == pytest.approx(6.0)
+    assert draft["micronutrients"]["allulose"] == pytest.approx(4.0)
+    assert draft["micronutrients"]["fructose"] == pytest.approx(1.5)
+    assert "sugar_alcohol" not in draft["micronutrients"]
+    assert draft["warnings"] == []
+
+    # Verify Open Food Facts maps polyols_100g -> sugar_alcohols (plus allulose/fructose).
+    off_payload = {
+        "status": 1,
+        "product": {
+            "code": "0099887766554",
+            "product_name": "Sugar-Free Chocolate",
+            "serving_quantity": "30",
+            "nutriments": {
+                "energy-kcal_100g": 420.0,
+                "proteins_100g": 6.0,
+                "carbohydrates_100g": 55.0,
+                "fat_100g": 28.0,
+                "fiber_100g": 10.0,
+                "polyols_100g": 22.0,
+                "polyols_unit": "g",
+                "allulose_100g": 5.0,
+                "allulose_unit": "g",
+                "fructose_100g": 1.0,
+                "fructose_unit": "g",
+            },
+        },
+    }
+
+    def fake_get(url: str, headers: dict[str, str] | None = None, timeout: float = 10.0):
+        request = httpx.Request("GET", url, headers=headers)
+        return httpx.Response(200, json=off_payload, request=request)
+
+    monkeypatch.setattr("app.services.barcode.httpx.get", fake_get)
+
+    off_res = client.get("/api/scanner/barcode/0099887766554")
+    assert off_res.status_code == 200
+    micros = {m["key"]: m for m in off_res.json()["food"]["micronutrients"]}
+    assert micros["sugar_alcohols"]["amount"] == pytest.approx(22.0)
+    assert micros["allulose"]["amount"] == pytest.approx(5.0)
+    assert micros["fructose"]["amount"] == pytest.approx(1.0)

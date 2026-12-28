@@ -29,7 +29,8 @@ Rules:
 - Set serving_description exactly as shown (e.g., "1 cup (240ml)" or "2 cookies (28g)").
 - Set servings_per_package and package_weight_g if printed or derivable from net weight.
 - Extract calories_kcal, protein_g, carbs_g, fat_g, fiber_g, sugar_g, added_sugar_g, saturated_fat_g, trans_fat_g, cholesterol_mg, and sodium_mg.
-- For micronutrients, use canonical snake_case keys such as: vitamin_a, vitamin_c, vitamin_d, vitamin_e, vitamin_k, thiamin, riboflavin, niacin, pantothenic_acid, vitamin_b6, biotin, folate, vitamin_b12, choline, calcium, iron, potassium, magnesium, phosphorus, zinc, copper, manganese, selenium, iodine, chromium, molybdenum, chloride, monounsaturated_fat, polyunsaturated_fat, omega_3_ala, omega_3_epa, omega_3_dha, omega_6, beta_carotene, lutein_zeaxanthin, lycopene, caffeine.
+- For micronutrients, use canonical snake_case keys such as: vitamin_a, vitamin_c, vitamin_d, vitamin_e, vitamin_k, thiamin, riboflavin, niacin, pantothenic_acid, vitamin_b6, biotin, folate, vitamin_b12, choline, calcium, iron, potassium, magnesium, phosphorus, zinc, copper, manganese, selenium, iodine, chromium, molybdenum, chloride, monounsaturated_fat, polyunsaturated_fat, omega_3_ala, omega_3_epa, omega_3_dha, omega_6, beta_carotene, lutein_zeaxanthin, lycopene, caffeine, sugar_alcohols, allulose, fructose.
+- Extract carbohydrate components into micronutrients in grams (unit "g") when printed: `sugar_alcohols` (total sugar alcohols / erythritol / sorbitol / xylitol / maltitol), `allulose`, and `fructose`.
 - If a micronutrient shows an absolute amount (mg, mcg/ug, g), provide amount and unit.
 - If a micronutrient shows only % Daily Value, provide percent_dv and leave amount null.
 - Leave any unreadable or absent field null; do not guess values.
@@ -37,11 +38,18 @@ Rules:
 """
 
 
+_NUTRIENT_KEY_ALIASES: dict[str, str] = {
+    "sugar_alcohol": "sugar_alcohols",
+    "polyols": "sugar_alcohols",
+    "polyol": "sugar_alcohols",
+}
+
+
 def _normalize_nutrient_key(raw_key: str) -> str:
     cleaned = raw_key.strip().lower()
     cleaned = re.sub(r"[\s\-]+", "_", cleaned)
     cleaned = re.sub(r"[^a-z0-9_]", "", cleaned)
-    return cleaned
+    return _NUTRIENT_KEY_ALIASES.get(cleaned, cleaned)
 
 
 def _normalize_unit(raw_unit: str | None) -> str | None:
@@ -150,13 +158,24 @@ def _append_validation_warnings(draft: LabelExtractionDraft) -> None:
         and draft.fat_g is not None
     ):
         implied_kcal = 4.0 * draft.protein_g + 4.0 * draft.carbs_g + 9.0 * draft.fat_g
+        excluded_carbs = (
+            max(0.0, draft.fiber_g or 0.0)
+            + max(0.0, draft.micronutrients.get("sugar_alcohols", 0.0))
+            + max(0.0, draft.micronutrients.get("allulose", 0.0))
+        )
+        net_carbs = max(0.0, draft.carbs_g - excluded_carbs)
+        net_implied_kcal = 4.0 * draft.protein_g + 4.0 * net_carbs + 9.0 * draft.fat_g
         reported = draft.calories_kcal
-        if reported > 0 and abs(implied_kcal - reported) / reported > 0.25:
+        if (
+            reported > 0
+            and abs(implied_kcal - reported) / reported > 0.25
+            and abs(net_implied_kcal - reported) / reported > 0.25
+        ):
             draft.warnings.append(
                 f"Reported calories ({reported:g} kcal) differ by more than 25% "
                 f"from implied macro calories ({implied_kcal:.0f} kcal)."
             )
-        elif reported == 0 and implied_kcal > 20:
+        elif reported == 0 and implied_kcal > 20 and net_implied_kcal > 20:
             draft.warnings.append(
                 f"Reported calories (0 kcal) differ significantly from "
                 f"implied macro calories ({implied_kcal:.0f} kcal)."

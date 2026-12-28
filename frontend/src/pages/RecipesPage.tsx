@@ -5,6 +5,7 @@ import {
   AlertCircle,
   CheckCircle2,
   ChefHat,
+  Eye,
   Loader2,
   Pencil,
   Plus,
@@ -38,6 +39,7 @@ function getErrorMessage(err: unknown, fallback: string): string {
 export function RecipesPage() {
   const queryClient = useQueryClient();
   const [search, setSearch] = useState('');
+  const [scopeFilter, setScopeFilter] = useState<'all' | 'mine' | 'shared'>('all');
   const [mealByRecipe, setMealByRecipe] = useState<Record<number, MealSlot>>({});
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -61,12 +63,23 @@ export function RecipesPage() {
     },
   });
 
+  const hasSharedRecipes = useMemo(
+    () => (recipesQuery.data ?? []).some((recipe) => recipe.is_owner === false),
+    [recipesQuery.data],
+  );
+
   const filteredRecipes = useMemo(() => {
     const all = recipesQuery.data ?? [];
     const q = search.trim().toLowerCase();
-    if (!q) return all;
-    return all.filter((recipe) => recipe.name.toLowerCase().includes(q));
-  }, [recipesQuery.data, search]);
+    return all.filter((recipe) => {
+      if (hasSharedRecipes) {
+        if (scopeFilter === 'mine' && recipe.is_owner === false) return false;
+        if (scopeFilter === 'shared' && recipe.is_owner !== false) return false;
+      }
+      if (q && !recipe.name.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [recipesQuery.data, search, scopeFilter, hasSharedRecipes]);
 
   const handleQuickLog = async (recipe: RecipeSummary) => {
     const slot = mealByRecipe[recipe.id] ?? 'lunch';
@@ -118,16 +131,44 @@ export function RecipesPage() {
       </div>
 
       {/* Search */}
-      <div className="relative">
-        <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-zinc-400" />
-        <input
-          type="search"
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          placeholder="Filter recipes by name…"
-          aria-label="Filter recipes"
-          className="w-full rounded-md border border-zinc-300 bg-white py-2 pr-3 pl-9 text-sm text-zinc-900 placeholder:text-zinc-400 focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/20 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100 dark:placeholder:text-zinc-500 dark:focus:border-emerald-500"
-        />
+      <div className="space-y-2.5">
+        <div className="relative">
+          <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-zinc-400" />
+          <input
+            type="search"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Filter recipes by name…"
+            aria-label="Filter recipes"
+            className="w-full rounded-md border border-zinc-300 bg-white py-2 pr-3 pl-9 text-sm text-zinc-900 placeholder:text-zinc-400 focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/20 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100 dark:placeholder:text-zinc-500 dark:focus:border-emerald-500"
+          />
+        </div>
+
+        {hasSharedRecipes && (
+          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter by ownership">
+            {(
+              [
+                { value: 'all', label: 'All' },
+                { value: 'mine', label: 'My Recipes' },
+                { value: 'shared', label: 'Shared With Me' },
+              ] as const
+            ).map((pill) => (
+              <button
+                key={pill.value}
+                type="button"
+                onClick={() => setScopeFilter(pill.value)}
+                className={[
+                  'rounded-full border px-3 py-1 text-xs font-medium transition-colors',
+                  scopeFilter === pill.value
+                    ? 'border-emerald-600 bg-emerald-50 text-emerald-800 dark:border-emerald-500 dark:bg-emerald-950/60 dark:text-emerald-300'
+                    : 'border-zinc-300 bg-white text-zinc-600 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800',
+                ].join(' ')}
+              >
+                {pill.label}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
       {statusMessage && (
@@ -201,6 +242,7 @@ export function RecipesPage() {
             const slot = mealByRecipe[recipe.id] ?? 'lunch';
             const isDeleting = deleteMutation.isPending && deleteMutation.variables === recipe.id;
             const isLogging = loggingRecipeId === recipe.id;
+            const isShared = recipe.is_owner === false;
 
             return (
               <div
@@ -216,51 +258,70 @@ export function RecipesPage() {
                       >
                         {recipe.name}
                       </Link>
-                      <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
-                        <span className="tabular-nums">{formatQuantity(recipe.servings_yield)}</span>{' '}
-                        {recipe.servings_yield === 1 ? 'serving' : 'servings'} ·{' '}
-                        <span className="tabular-nums">{recipe.ingredient_count}</span>{' '}
-                        {recipe.ingredient_count === 1 ? 'ingredient' : 'ingredients'}
-                      </p>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-zinc-500 dark:text-zinc-400">
+                        <span>
+                          <span className="tabular-nums">{formatQuantity(recipe.servings_yield)}</span>{' '}
+                          {recipe.servings_yield === 1 ? 'serving' : 'servings'} ·{' '}
+                          <span className="tabular-nums">{recipe.ingredient_count}</span>{' '}
+                          {recipe.ingredient_count === 1 ? 'ingredient' : 'ingredients'}
+                        </span>
+                        {isShared && (
+                          <span className="rounded-sm border border-sky-200 bg-sky-50 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:border-sky-800/70 dark:bg-sky-950/60 dark:text-sky-300">
+                            {recipe.owner_name ? `Shared by ${recipe.owner_name}` : 'Shared'}
+                          </span>
+                        )}
+                      </div>
                     </div>
 
                     <div className="flex shrink-0 items-center gap-1">
-                      <Link
-                        to={`/recipes/${recipe.id}`}
-                        aria-label={`Edit ${recipe.name}`}
-                        title="Edit recipe"
-                        className="flex h-8 w-8 items-center justify-center rounded-md border border-zinc-200 text-zinc-600 transition-colors hover:bg-zinc-100 hover:text-zinc-900 dark:border-zinc-700 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
-                      >
-                        <Pencil className="h-3.5 w-3.5" />
-                      </Link>
-                      {confirmDeleteId === recipe.id ? (
-                        <div className="flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => deleteMutation.mutate(recipe.id)}
-                            disabled={isDeleting}
-                            className="rounded-md bg-red-600 px-2 py-1 text-xs font-medium text-white hover:bg-red-700 disabled:opacity-60"
-                          >
-                            {isDeleting ? '…' : 'Confirm'}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteId(null)}
-                            className="rounded-md border border-zinc-300 px-2 py-1 text-xs font-medium text-zinc-600 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
-                          >
-                            Cancel
-                          </button>
-                        </div>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteId(recipe.id)}
-                          aria-label={`Delete ${recipe.name}`}
-                          title="Delete recipe"
-                          className="flex h-8 w-8 items-center justify-center rounded-md border border-zinc-200 text-zinc-500 transition-colors hover:border-red-300 hover:bg-red-50 hover:text-red-700 dark:border-zinc-700 dark:text-zinc-400 dark:hover:border-red-900/60 dark:hover:bg-red-950/50 dark:hover:text-red-300"
+                      {isShared ? (
+                        <Link
+                          to={`/recipes/${recipe.id}`}
+                          className="inline-flex h-8 items-center gap-1 rounded-md border border-zinc-200 px-2.5 text-xs font-medium text-zinc-700 transition-colors hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
                         >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
+                          <Eye className="h-3.5 w-3.5" />
+                          <span>View</span>
+                        </Link>
+                      ) : (
+                        <>
+                          <Link
+                            to={`/recipes/${recipe.id}`}
+                            aria-label={`Edit ${recipe.name}`}
+                            title="Edit recipe"
+                            className="flex h-8 w-8 items-center justify-center rounded-md border border-zinc-200 text-zinc-600 transition-colors hover:bg-zinc-100 hover:text-zinc-900 dark:border-zinc-700 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                          </Link>
+                          {confirmDeleteId === recipe.id ? (
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => deleteMutation.mutate(recipe.id)}
+                                disabled={isDeleting}
+                                className="rounded-md bg-red-600 px-2 py-1 text-xs font-medium text-white hover:bg-red-700 disabled:opacity-60"
+                              >
+                                {isDeleting ? '…' : 'Confirm'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(null)}
+                                className="rounded-md border border-zinc-300 px-2 py-1 text-xs font-medium text-zinc-600 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(recipe.id)}
+                              aria-label={`Delete ${recipe.name}`}
+                              title="Delete recipe"
+                              className="flex h-8 w-8 items-center justify-center rounded-md border border-zinc-200 text-zinc-500 transition-colors hover:border-red-300 hover:bg-red-50 hover:text-red-700 dark:border-zinc-700 dark:text-zinc-400 dark:hover:border-red-900/60 dark:hover:bg-red-950/50 dark:hover:text-red-300"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </>
                       )}
                     </div>
                   </div>

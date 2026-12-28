@@ -77,3 +77,67 @@ class UserGoal(Base):
     sugar_g: Mapped[float] = mapped_column(Float, nullable=False, default=50.0)
 
     user: Mapped[User] = relationship("User", back_populates="goals")
+
+
+class UserShare(Base):
+    __tablename__ = "user_shares"
+    __table_args__ = (
+        UniqueConstraint(
+            "owner_user_id",
+            "shared_with_user_id",
+            name="uq_user_shares_owner_target",
+        ),
+        CheckConstraint(
+            "owner_user_id != shared_with_user_id",
+            name="ck_user_shares_not_self",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    owner_user_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    shared_with_user_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class UserCarbSettings(Base):
+    __tablename__ = "user_carb_settings"
+    __table_args__ = (
+        CheckConstraint(
+            "carb_mode IN ('total', 'net')",
+            name="ck_user_carb_settings_mode",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("users.id", ondelete="CASCADE"),
+        unique=True,
+        nullable=False,
+        index=True,
+    )
+    carb_mode: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="total"
+    )
+    exclude_fiber: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    exclude_sugar_alcohols: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True
+    )
+    exclude_allulose: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True
+    )
+    exclude_fructose: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )

@@ -331,5 +331,32 @@
     "usda_nutrient_id": 1057,
     "off_key": "caffeine",
     "fda_daily_value": null
+  },
+  {
+    "key": "sugar_alcohols",
+    "name": "Sugar Alcohols",
+    "unit": "g",
+    "category": "other",
+    "usda_nutrient_id": 1086,
+    "off_key": "polyols",
+    "fda_daily_value": null
+  },
+  {
+    "key": "allulose",
+    "name": "Allulose",
+    "unit": "g",
+    "category": "other",
+    "usda_nutrient_id": null,
+    "off_key": "allulose",
+    "fda_daily_value": null
+  },
+  {
+    "key": "fructose",
+    "name": "Fructose",
+    "unit": "g",
+    "category": "other",
+    "usda_nutrient_id": 1012,
+    "off_key": "fructose",
+    "fda_daily_value": null
   }
 ]

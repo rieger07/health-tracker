@@ -1,20 +1,27 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ChangeEvent, FormEvent } from 'react';
-import { Link } from 'react-router-dom';
-import { useQueryClient } from '@tanstack/react-query';
+import { Link, useSearchParams } from 'react-router-dom';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertCircle,
   Camera,
   CameraOff,
   CheckCircle2,
+  ImageUp,
   Loader2,
   PenLine,
   ScanBarcode,
   Search,
   Sparkles,
-  Upload,
 } from 'lucide-react';
-import { ApiError, createFoodLog, extractLabelImage, lookupBarcode } from '../api/client';
+import {
+  ApiError,
+  createFoodLog,
+  extractLabelImage,
+  fetchFood,
+  fetchGoals,
+  lookupBarcode,
+} from '../api/client';
 import type {
   BarcodeLookupResult,
   FoodDetail,
@@ -25,8 +32,10 @@ import { BarcodeCamera } from '../components/BarcodeCamera';
 import { FractionInput } from '../components/FractionInput';
 import { LabelReviewForm } from '../components/LabelReviewForm';
 import { useAuth } from '../context/AuthContext';
+import { decodeBarcodeFromImageFile } from '../utils/barcodeImage';
 import { resizeImageForUpload } from '../utils/imageResize';
 import {
+  computeNetCarbs,
   computeScaledMacros,
   resolveBasisFactor,
   todayIsoDate,
@@ -69,6 +78,52 @@ function fmt(val: number, decimals = 0): string {
   return decimals > 0 ? val.toFixed(decimals).replace(/\.0$/, '') : String(Math.round(val));
 }
 
+function roundNutrient(val: number | null | undefined, factor: number): number | null {
+  if (val === null || val === undefined || !Number.isFinite(val)) return null;
+  return Number((val * factor).toFixed(2));
+}
+
+function foodToPerServingDraft(food: FoodDetail): LabelExtractionDraft {
+  const basisAmount = food.basis_amount > 0 ? food.basis_amount : 1;
+  const scale =
+    food.basis_unit === 'g'
+      ? (food.serving_size_g && food.serving_size_g > 0 ? food.serving_size_g : 100) / basisAmount
+      : 1 / basisAmount;
+
+  const micronutrients: Record<string, number> = {};
+  for (const item of food.micronutrients ?? []) {
+    if (Number.isFinite(item.amount)) {
+      micronutrients[item.key] = Number((item.amount * scale).toFixed(2));
+    }
+  }
+
+  return {
+    name: food.name,
+    brand: food.brand,
+    barcode: food.barcode,
+    serving_size_g:
+      food.serving_size_g ?? (food.basis_unit === 'g' ? 100 : null),
+    serving_description:
+      food.serving_description ??
+      (food.basis_unit === 'g' && !food.serving_size_g ? '100 g' : null),
+    servings_per_package: food.servings_per_package,
+    package_weight_g: food.package_weight_g,
+    calories_kcal: roundNutrient(food.calories_kcal, scale),
+    protein_g: roundNutrient(food.protein_g, scale),
+    carbs_g: roundNutrient(food.carbs_g, scale),
+    fat_g: roundNutrient(food.fat_g, scale),
+    fiber_g: roundNutrient(food.fiber_g, scale),
+    sugar_g: roundNutrient(food.sugar_g, scale),
+    added_sugar_g: roundNutrient(food.added_sugar_g, scale),
+    saturated_fat_g: roundNutrient(food.saturated_fat_g, scale),
+    trans_fat_g: roundNutrient(food.trans_fat_g, scale),
+    cholesterol_mg: roundNutrient(food.cholesterol_mg, scale),
+    sodium_mg: roundNutrient(food.sodium_mg, scale),
+    micronutrients,
+    warnings: [],
+  };
+}
+
 function getErrorMessage(err: unknown, fallback: string): string {
   if (err instanceof ApiError) return err.detail;
   if (err instanceof Error) return err.message;
@@ -76,13 +131,21 @@ function getErrorMessage(err: unknown, fallback: string): string {
 }
 
 export function ScannerPage() {
-  const { config } = useAuth();
+  const { user, config } = useAuth();
   const queryClient = useQueryClient();
-  const labelInputRef = useRef<HTMLInputElement | null>(null);
+  const [searchParams] = useSearchParams();
+  const foodIdParam = searchParams.get('foodId');
+
+  const barcodeUploadInputRef = useRef<HTMLInputElement | null>(null);
+  const labelCameraInputRef = useRef<HTMLInputElement | null>(null);
+  const labelUploadInputRef = useRef<HTMLInputElement | null>(null);
+  const labelTargetFoodRef = useRef<FoodDetail | null>(null);
 
   const [cameraOpen, setCameraOpen] = useState(false);
   const [barcodeInput, setBarcodeInput] = useState('');
   const [lookingUp, setLookingUp] = useState(false);
+  const [decodingBarcodeImage, setDecodingBarcodeImage] = useState(false);
+  const [loadingFoodParam, setLoadingFoodParam] = useState(false);
   const [lookupError, setLookupError] = useState<string | null>(null);
   const [lookupResult, setLookupResult] = useState<BarcodeLookupResult | null>(null);
   const [activeFood, setActiveFood] = useState<FoodDetail | null>(null);
@@ -90,6 +153,8 @@ export function ScannerPage() {
   const [extractingLabel, setExtractingLabel] = useState(false);
   const [labelError, setLabelError] = useState<string | null>(null);
   const [reviewDraft, setReviewDraft] = useState<LabelExtractionDraft | null>(null);
+  const [reviewTargetFood, setReviewTargetFood] = useState<FoodDetail | null>(null);
+  const [reviewKey, setReviewKey] = useState(0);
 
   const [mealSlot, setMealSlot] = useState<MealSlot>('snack');
   const [quantity, setQuantity] = useState<number>(1);
@@ -99,6 +164,54 @@ export function ScannerPage() {
   const [logSuccess, setLogSuccess] = useState<string | null>(null);
 
   const geminiEnabled = config?.gemini_enabled === true;
+
+  const goalsQuery = useQuery({
+    queryKey: ['goals'],
+    queryFn: fetchGoals,
+    staleTime: 60_000,
+  });
+  const carbGoals = goalsQuery.data;
+  const isNetCarbsMode = carbGoals?.carb_mode === 'net';
+
+  useEffect(() => {
+    if (!foodIdParam) return;
+    const parsedFoodId = Number(foodIdParam);
+    if (!Number.isInteger(parsedFoodId) || parsedFoodId <= 0) {
+      setLookupError('Invalid food ID in URL.');
+      return;
+    }
+
+    let cancelled = false;
+    setLoadingFoodParam(true);
+    setLookupError(null);
+    setLookupResult(null);
+    setReviewDraft(null);
+    setReviewTargetFood(null);
+    setLogError(null);
+    setLogSuccess(null);
+
+    void (async () => {
+      try {
+        const food = await fetchFood(parsedFoodId);
+        if (cancelled) return;
+        setActiveFood(food);
+        setBarcodeInput(food.barcode ?? '');
+        setQuantity(1);
+      } catch (err) {
+        if (!cancelled) {
+          setLookupError(getErrorMessage(err, 'Failed to load food details.'));
+        }
+      } finally {
+        if (!cancelled) {
+          setLoadingFoodParam(false);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [foodIdParam]);
 
   const unitOptions: UnitOption[] = useMemo(
     () => (activeFood ? unitOptionsForFood(activeFood) : []),
@@ -135,6 +248,8 @@ export function ScannerPage() {
     setLookupResult(null);
     setActiveFood(null);
     setReviewDraft(null);
+    setReviewTargetFood(null);
+    setLabelError(null);
     setLogError(null);
     setLogSuccess(null);
 
@@ -165,11 +280,56 @@ export function ScannerPage() {
     [performLookup],
   );
 
-  const handleOpenManualEntry = () => {
-    const code = lookupResult?.barcode || barcodeInput.trim() || null;
-    setReviewDraft({ ...EMPTY_DRAFT, barcode: code });
+  const handleBarcodeImageChange = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setDecodingBarcodeImage(true);
+    setLookupError(null);
+    setLogSuccess(null);
+
+    try {
+      const code = await decodeBarcodeFromImageFile(file);
+      if (!code) {
+        setLookupError(
+          'No UPC or EAN barcode was detected in that image. Try a clearer crop or enter the digits manually.',
+        );
+        return;
+      }
+      await performLookup(code);
+    } catch (err) {
+      setLookupError(getErrorMessage(err, 'Could not decode barcode from image.'));
+    } finally {
+      setDecodingBarcodeImage(false);
+    }
+  };
+
+  const openReviewForm = (draft: LabelExtractionDraft, targetFood: FoodDetail | null) => {
+    setReviewDraft(draft);
+    setReviewTargetFood(targetFood);
+    setReviewKey((prev) => prev + 1);
     setLabelError(null);
     setLogSuccess(null);
+  };
+
+  const handleOpenManualEntry = () => {
+    const code = lookupResult?.barcode || barcodeInput.trim() || null;
+    openReviewForm({ ...EMPTY_DRAFT, barcode: code }, null);
+  };
+
+  const handleEditActiveFoodManually = () => {
+    if (!activeFood) return;
+    openReviewForm(foodToPerServingDraft(activeFood), activeFood);
+  };
+
+  const triggerLabelPicker = (mode: 'camera' | 'upload', targetFood: FoodDetail | null) => {
+    labelTargetFoodRef.current = targetFood;
+    if (mode === 'camera') {
+      labelCameraInputRef.current?.click();
+    } else {
+      labelUploadInputRef.current?.click();
+    }
   };
 
   const handleLabelFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
@@ -177,19 +337,32 @@ export function ScannerPage() {
     e.target.value = '';
     if (!file) return;
 
+    const targetFood = labelTargetFoodRef.current;
+    labelTargetFoodRef.current = null;
+
     setExtractingLabel(true);
     setLabelError(null);
     setReviewDraft(null);
+    setReviewTargetFood(null);
     setLogSuccess(null);
 
     try {
       const resized = await resizeImageForUpload(file, 1600, 0.85);
-      const barcode = lookupResult?.barcode || barcodeInput.trim() || undefined;
+      const barcode =
+        targetFood?.barcode || lookupResult?.barcode || barcodeInput.trim() || undefined;
       const draft = await extractLabelImage(resized, 'label.jpg', barcode);
-      setReviewDraft({
-        ...draft,
-        barcode: draft.barcode ?? barcode ?? null,
-      });
+      const mergedDraft: LabelExtractionDraft = targetFood
+        ? {
+            ...draft,
+            name: draft.name || targetFood.name,
+            brand: draft.brand || targetFood.brand,
+            barcode: draft.barcode || targetFood.barcode || barcode || null,
+          }
+        : {
+            ...draft,
+            barcode: draft.barcode ?? barcode ?? null,
+          };
+      openReviewForm(mergedDraft, targetFood);
     } catch (err) {
       setLabelError(getErrorMessage(err, 'Failed to extract nutrition label.'));
     } finally {
@@ -197,17 +370,19 @@ export function ScannerPage() {
     }
   };
 
-  const triggerLabelPhotoPicker = () => {
-    labelInputRef.current?.click();
-  };
-
   const handleReviewSaved = (savedFood: FoodDetail) => {
     setReviewDraft(null);
+    setReviewTargetFood(null);
     setActiveFood(savedFood);
+    setBarcodeInput(savedFood.barcode ?? barcodeInput);
     setQuantity(1);
     setLogError(null);
     setLogSuccess(null);
-    void queryClient.invalidateQueries({ queryKey: ['foods'] });
+    void Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['food-search'] }),
+      queryClient.invalidateQueries({ queryKey: ['foods'] }),
+      queryClient.invalidateQueries({ queryKey: ['food-detail', savedFood.id] }),
+    ]);
   };
 
   const handleLogToDiary = async () => {
@@ -240,6 +415,13 @@ export function ScannerPage() {
     }
   };
 
+  const activeFoodIsShared = Boolean(
+    activeFood?.owner_name && activeFood.owner_user_id !== user?.id,
+  );
+  const canUpdateActiveFoodInPlace = Boolean(
+    activeFood && user && activeFood.owner_user_id === user.id,
+  );
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -252,20 +434,66 @@ export function ScannerPage() {
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setCameraOpen((prev) => !prev)}
-          className={[
-            'inline-flex items-center gap-2 rounded-md border px-3.5 py-2 text-sm font-medium transition-colors',
-            cameraOpen
-              ? 'border-zinc-300 bg-white text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800'
-              : 'border-emerald-600 bg-emerald-600 text-white hover:bg-emerald-700',
-          ].join(' ')}
-        >
-          {cameraOpen ? <CameraOff className="h-4 w-4" /> : <Camera className="h-4 w-4" />}
-          <span>{cameraOpen ? 'Close Camera' : 'Open Camera'}</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => barcodeUploadInputRef.current?.click()}
+            disabled={decodingBarcodeImage || lookingUp}
+            className="inline-flex items-center gap-2 rounded-md border border-zinc-300 bg-white px-3.5 py-2 text-sm font-medium text-zinc-700 transition-colors hover:bg-zinc-50 disabled:cursor-not-allowed disabled:opacity-60 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+          >
+            {decodingBarcodeImage ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <ImageUp className="h-4 w-4" />
+            )}
+            <span>{decodingBarcodeImage ? 'Decoding…' : 'Upload Barcode Image'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setCameraOpen((prev) => !prev)}
+            className={[
+              'inline-flex items-center gap-2 rounded-md border px-3.5 py-2 text-sm font-medium transition-colors',
+              cameraOpen
+                ? 'border-zinc-300 bg-white text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800'
+                : 'border-emerald-600 bg-emerald-600 text-white hover:bg-emerald-700',
+            ].join(' ')}
+          >
+            {cameraOpen ? <CameraOff className="h-4 w-4" /> : <Camera className="h-4 w-4" />}
+            <span>{cameraOpen ? 'Close Camera' : 'Open Camera'}</span>
+          </button>
+        </div>
       </div>
+
+      {/* Hidden barcode image upload input (no capture attribute) */}
+      <input
+        ref={barcodeUploadInputRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        onChange={(e) => void handleBarcodeImageChange(e)}
+      />
+
+      {/* Hidden label inputs (camera vs gallery upload) */}
+      {geminiEnabled && (
+        <>
+          <input
+            ref={labelCameraInputRef}
+            type="file"
+            accept="image/*"
+            capture="environment"
+            className="hidden"
+            onChange={(e) => void handleLabelFileChange(e)}
+          />
+          <input
+            ref={labelUploadInputRef}
+            type="file"
+            accept="image/*"
+            className="hidden"
+            onChange={(e) => void handleLabelFileChange(e)}
+          />
+        </>
+      )}
 
       {/* Live Barcode Camera */}
       {cameraOpen && <BarcodeCamera onDetected={handleBarcodeDetected} active={cameraOpen} />}
@@ -319,18 +547,6 @@ export function ScannerPage() {
         )}
       </form>
 
-      {/* Hidden shared file input for Gemini label scanning */}
-      {geminiEnabled && (
-        <input
-          ref={labelInputRef}
-          type="file"
-          accept="image/*"
-          capture="environment"
-          className="hidden"
-          onChange={(e) => void handleLabelFileChange(e)}
-        />
-      )}
-
       {/* Standalone Gemini Label Photo Card */}
       {geminiEnabled && (
         <div className="rounded-lg border border-zinc-200 bg-white p-4 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
@@ -344,24 +560,36 @@ export function ScannerPage() {
                   Scan Nutrition Label Photo
                 </h2>
                 <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                  Take or upload a photo of a Nutrition Facts panel to extract values with Gemini.
+                  Take a photo or upload an image of a Nutrition Facts panel to extract values with
+                  Gemini.
                 </p>
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={triggerLabelPhotoPicker}
-              disabled={extractingLabel}
-              className="inline-flex shrink-0 items-center justify-center gap-2 rounded-md border border-emerald-600/40 bg-emerald-50 px-3.5 py-2 text-sm font-medium text-emerald-800 transition-colors hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-60 dark:border-emerald-500/40 dark:bg-emerald-950/60 dark:text-emerald-300 dark:hover:bg-emerald-950"
-            >
-              {extractingLabel ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : (
-                <Upload className="h-4 w-4" />
-              )}
-              <span>{extractingLabel ? 'Extracting…' : 'Scan Label Photo'}</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => triggerLabelPicker('camera', null)}
+                disabled={extractingLabel}
+                className="inline-flex shrink-0 items-center justify-center gap-2 rounded-md border border-emerald-600/40 bg-emerald-50 px-3.5 py-2 text-sm font-medium text-emerald-800 transition-colors hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-60 dark:border-emerald-500/40 dark:bg-emerald-950/60 dark:text-emerald-300 dark:hover:bg-emerald-950"
+              >
+                {extractingLabel ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Camera className="h-4 w-4" />
+                )}
+                <span>{extractingLabel ? 'Extracting…' : 'Take Photo'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => triggerLabelPicker('upload', null)}
+                disabled={extractingLabel}
+                className="inline-flex shrink-0 items-center justify-center gap-2 rounded-md border border-zinc-300 bg-white px-3.5 py-2 text-sm font-medium text-zinc-700 transition-colors hover:bg-zinc-50 disabled:cursor-not-allowed disabled:opacity-60 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-200 dark:hover:bg-zinc-800"
+              >
+                <ImageUp className="h-4 w-4" />
+                <span>Upload Image</span>
+              </button>
+            </div>
           </div>
 
           {labelError && (
@@ -376,6 +604,14 @@ export function ScannerPage() {
         </div>
       )}
 
+      {/* Loading state for ?foodId= query param */}
+      {loadingFoodParam && (
+        <div className="flex items-center justify-center rounded-lg border border-zinc-200 bg-white p-8 text-sm text-zinc-500 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-400">
+          <Loader2 className="mr-2 h-4 w-4 animate-spin text-emerald-600" />
+          <span>Loading food…</span>
+        </div>
+      )}
+
       {/* Not Found Empty State */}
       {lookupResult && !lookupResult.found && !reviewDraft && !activeFood && (
         <div className="rounded-lg border border-zinc-200 bg-white p-6 text-center shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
@@ -386,21 +622,32 @@ export function ScannerPage() {
           <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
             This barcode is not in your database or Open Food Facts yet.
           </p>
-          <div className="mt-4 flex flex-col justify-center gap-2 sm:flex-row">
+          <div className="mt-4 flex flex-col justify-center gap-2 sm:flex-row sm:flex-wrap">
             {geminiEnabled && (
-              <button
-                type="button"
-                onClick={triggerLabelPhotoPicker}
-                disabled={extractingLabel}
-                className="inline-flex items-center justify-center gap-2 rounded-md bg-emerald-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-emerald-700 disabled:opacity-60"
-              >
-                {extractingLabel ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <Sparkles className="h-4 w-4" />
-                )}
-                <span>Scan Nutrition Label (Gemini)</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => triggerLabelPicker('camera', null)}
+                  disabled={extractingLabel}
+                  className="inline-flex items-center justify-center gap-2 rounded-md bg-emerald-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-emerald-700 disabled:opacity-60"
+                >
+                  {extractingLabel ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Camera className="h-4 w-4" />
+                  )}
+                  <span>Take Photo</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => triggerLabelPicker('upload', null)}
+                  disabled={extractingLabel}
+                  className="inline-flex items-center justify-center gap-2 rounded-md border border-emerald-600/40 bg-emerald-50 px-4 py-2 text-sm font-medium text-emerald-800 transition-colors hover:bg-emerald-100 disabled:opacity-60 dark:border-emerald-500/40 dark:bg-emerald-950/60 dark:text-emerald-300 dark:hover:bg-emerald-950"
+                >
+                  <ImageUp className="h-4 w-4" />
+                  <span>Upload Image</span>
+                </button>
+              </>
             )}
             <button
               type="button"
@@ -417,15 +664,23 @@ export function ScannerPage() {
       {/* Label Review Form */}
       {reviewDraft && (
         <LabelReviewForm
+          key={reviewKey}
           draft={reviewDraft}
           initialBarcode={lookupResult?.barcode || barcodeInput.trim() || undefined}
+          existingFood={reviewTargetFood}
+          canUpdateInPlace={Boolean(
+            reviewTargetFood && user && reviewTargetFood.owner_user_id === user.id,
+          )}
           onSaved={handleReviewSaved}
-          onCancel={() => setReviewDraft(null)}
+          onCancel={() => {
+            setReviewDraft(null);
+            setReviewTargetFood(null);
+          }}
         />
       )}
 
       {/* Found Food / Saved Food Card */}
-      {activeFood && (
+      {activeFood && !reviewDraft && (
         <div className="space-y-4 rounded-lg border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
           <div className="flex flex-wrap items-start justify-between gap-2 border-b border-zinc-200 pb-3 dark:border-zinc-800">
             <div>
@@ -436,6 +691,11 @@ export function ScannerPage() {
                 <span className="rounded-sm border border-zinc-200 bg-zinc-100 px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-zinc-600 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300">
                   {lookupResult?.source ?? activeFood.source}
                 </span>
+                {activeFoodIsShared && (
+                  <span className="rounded-sm border border-sky-200 bg-sky-50 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:border-sky-800/70 dark:bg-sky-950/60 dark:text-sky-300">
+                    Shared · {activeFood.owner_name}
+                  </span>
+                )}
               </div>
               <p className="mt-0.5 text-sm text-zinc-500 dark:text-zinc-400">
                 {[activeFood.brand, activeFood.barcode ? `UPC ${activeFood.barcode}` : null]
@@ -480,6 +740,67 @@ export function ScannerPage() {
             </div>
           </div>
 
+          {/* Update from Label Section */}
+          <div className="rounded-md border border-zinc-200 bg-zinc-50 p-3 dark:border-zinc-800 dark:bg-zinc-950">
+            <div className="flex flex-col justify-between gap-2.5 sm:flex-row sm:items-center">
+              <div>
+                <h3 className="text-xs font-semibold uppercase tracking-wide text-zinc-700 dark:text-zinc-300">
+                  Update from Label
+                </h3>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                  {canUpdateActiveFoodInPlace
+                    ? 'Fix outdated nutrition facts on your saved food.'
+                    : 'Save an updated copy to your foods for future scans and users you share with.'}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {geminiEnabled && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => triggerLabelPicker('camera', activeFood)}
+                      disabled={extractingLabel}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-emerald-600/40 bg-emerald-50 px-3 py-1.5 text-xs font-medium text-emerald-800 transition-colors hover:bg-emerald-100 disabled:opacity-60 dark:border-emerald-500/40 dark:bg-emerald-950/60 dark:text-emerald-300 dark:hover:bg-emerald-950"
+                    >
+                      {extractingLabel ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Camera className="h-3.5 w-3.5" />
+                      )}
+                      <span>Update via Camera</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => triggerLabelPicker('upload', activeFood)}
+                      disabled={extractingLabel}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-emerald-600/40 bg-emerald-50 px-3 py-1.5 text-xs font-medium text-emerald-800 transition-colors hover:bg-emerald-100 disabled:opacity-60 dark:border-emerald-500/40 dark:bg-emerald-950/60 dark:text-emerald-300 dark:hover:bg-emerald-950"
+                    >
+                      <ImageUp className="h-3.5 w-3.5" />
+                      <span>Update via Image Upload</span>
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  onClick={handleEditActiveFoodManually}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-zinc-300 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 transition-colors hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                >
+                  <PenLine className="h-3.5 w-3.5" />
+                  <span>Edit Manually</span>
+                </button>
+              </div>
+            </div>
+            {labelError && (
+              <div
+                role="alert"
+                className="mt-2.5 flex items-start gap-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300"
+              >
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <span>{labelError}</span>
+              </div>
+            )}
+          </div>
+
           {/* Macro preview */}
           {preview && (
             <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
@@ -501,11 +822,31 @@ export function ScannerPage() {
               </div>
               <div className="rounded-md border border-zinc-200 bg-zinc-50 p-3 dark:border-zinc-800 dark:bg-zinc-950">
                 <p className="text-[11px] font-medium uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
-                  Carbs
+                  {isNetCarbsMode ? 'Net Carbs' : 'Carbs'}
                 </p>
                 <p className="mt-0.5 text-xl font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
-                  {fmt(preview.macros.carbs_g, 1)}g
+                  {fmt(
+                    isNetCarbsMode
+                      ? computeNetCarbs(
+                          preview.macros.carbs_g,
+                          {
+                            fiber_g: preview.macros.fiber_g,
+                            sugar_alcohols_g: preview.macros.sugar_alcohols_g,
+                            allulose_g: preview.macros.allulose_g,
+                            fructose_g: preview.macros.fructose_g,
+                          },
+                          carbGoals,
+                        )
+                      : preview.macros.carbs_g,
+                    1,
+                  )}
+                  g
                 </p>
+                {isNetCarbsMode && (
+                  <p className="mt-0.5 text-[11px] tabular-nums text-zinc-500 dark:text-zinc-400">
+                    Total: {fmt(preview.macros.carbs_g, 1)}g
+                  </p>
+                )}
               </div>
               <div className="rounded-md border border-zinc-200 bg-zinc-50 p-3 dark:border-zinc-800 dark:bg-zinc-950">
                 <p className="text-[11px] font-medium uppercase tracking-wide text-zinc-500 dark:text-zinc-400">

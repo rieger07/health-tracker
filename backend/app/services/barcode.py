@@ -6,13 +6,14 @@ import re
 from typing import Any
 
 import httpx
-from sqlalchemy import case, select
+from sqlalchemy import case, or_, select
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.database import sync_food_fts
 from app.models.food import Food, FoodNutrient, FoodPortion, Nutrient
 from app.models.recipe import Recipe
 from app.schemas.scanner import FoodDetail, FoodPortionOut, NutrientAmountOut
+from app.services.sharing import get_owner_names_map, get_shared_owner_ids
 
 logger = logging.getLogger(__name__)
 
@@ -305,28 +306,31 @@ def lookup_local_barcode(db: Session, raw_barcode: str, user_id: int) -> Food | 
     if not candidates:
         return None
 
+    shared_owner_ids = get_shared_owner_ids(db, user_id)
+    owner_filters = [Food.owner_user_id == user_id, Food.owner_user_id.is_(None)]
+    priority_whens = [(Food.owner_user_id == user_id, 0)]
+    if shared_owner_ids:
+        owner_filters.append(Food.owner_user_id.in_(shared_owner_ids))
+        priority_whens.append((Food.owner_user_id.in_(shared_owner_ids), 1))
+
+    owner_priority = case(*priority_whens, else_=2)
     exact_rank = case((Food.barcode == candidates[0], 0), else_=1)
 
-    for owner_clause in (Food.owner_user_id == user_id, Food.owner_user_id.is_(None)):
-        stmt = (
-            select(Food)
-            .options(
-                selectinload(Food.portions),
-                selectinload(Food.nutrient_values).joinedload(FoodNutrient.nutrient),
-            )
-            .where(
-                Food.is_archived.is_(False),
-                owner_clause,
-                Food.barcode.in_(candidates),
-            )
-            .order_by(exact_rank, Food.updated_at.desc(), Food.id.desc())
-            .limit(1)
+    stmt = (
+        select(Food)
+        .options(
+            selectinload(Food.portions),
+            selectinload(Food.nutrient_values).joinedload(FoodNutrient.nutrient),
         )
-        match = db.execute(stmt).unique().scalar_one_or_none()
-        if match is not None:
-            return match
-
-    return None
+        .where(
+            Food.is_archived.is_(False),
+            or_(*owner_filters),
+            Food.barcode.in_(candidates),
+        )
+        .order_by(owner_priority, Food.updated_at.desc(), exact_rank, Food.id.desc())
+        .limit(1)
+    )
+    return db.execute(stmt).unique().scalar_one_or_none()
 
 
 def fetch_open_food_facts(code: str, user_agent: str) -> dict[str, Any] | None:
@@ -472,22 +476,40 @@ def lookup_barcode(
     normalized = candidates[0]
     local_food = lookup_local_barcode(db, normalized, user_id)
     if local_food is not None:
+        # Preserve viewer context for router serialization when called without viewer_user_id.
+        local_food._viewer_user_id = user_id  # type: ignore[attr-defined]
         return local_food, normalized, local_food.source
 
     for candidate in candidates:
         product = fetch_open_food_facts(candidate, user_agent)
         if product is not None:
             cached_food = parse_and_cache_off_product(db, product, candidate)
+            cached_food._viewer_user_id = user_id  # type: ignore[attr-defined]
             return cached_food, normalized, cached_food.source
 
     return None, normalized, None
 
 
-def serialize_food_detail(db: Session, food: Food) -> FoodDetail:
+def serialize_food_detail(
+    db: Session,
+    food: Food,
+    viewer_user_id: int | None = None,
+) -> FoodDetail:
     try:
         from app.services.nutrients import compute_percent_dv
     except ImportError:
         compute_percent_dv = None
+
+    effective_viewer_id = (
+        viewer_user_id
+        if viewer_user_id is not None
+        else getattr(food, "_viewer_user_id", None)
+    )
+    owner_name: str | None = None
+    if food.owner_user_id is not None and food.owner_user_id != effective_viewer_id:
+        owner_name = get_owner_names_map(db, [food.owner_user_id]).get(
+            food.owner_user_id
+        )
 
     recipe_id = db.scalar(select(Recipe.id).where(Recipe.food_id == food.id))
 
@@ -531,6 +553,7 @@ def serialize_food_detail(db: Session, food: Food) -> FoodDetail:
     return FoodDetail(
         id=food.id,
         owner_user_id=food.owner_user_id,
+        owner_name=owner_name,
         source=food.source,
         name=food.name,
         brand=food.brand,

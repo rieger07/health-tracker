@@ -1,12 +1,14 @@
 import { useState } from 'react';
 import type { FormEvent } from 'react';
 import { AlertCircle, AlertTriangle, Loader2, Plus, Save, Trash2 } from 'lucide-react';
-import { ApiError, createFood } from '../api/client';
-import type { FoodDetail, LabelExtractionDraft } from '../api/types';
+import { ApiError, createFood, updateFood } from '../api/client';
+import type { FoodCreateInput, FoodDetail, LabelExtractionDraft } from '../api/types';
 
 export interface LabelReviewFormProps {
   draft: LabelExtractionDraft;
   initialBarcode?: string;
+  existingFood?: FoodDetail | null;
+  canUpdateInPlace?: boolean;
   onSaved: (food: FoodDetail) => void;
   onCancel: () => void;
 }
@@ -43,15 +45,24 @@ const INPUT_CLASS =
 const LABEL_CLASS =
   'mb-1 block text-xs font-medium uppercase tracking-wide text-zinc-600 dark:text-zinc-400';
 
+const CARB_COMPONENT_KEYS = new Set(['sugar_alcohols', 'allulose', 'fructose']);
+
 export function LabelReviewForm({
   draft,
   initialBarcode,
+  existingFood = null,
+  canUpdateInPlace = false,
   onSaved,
   onCancel,
 }: LabelReviewFormProps) {
+  const isUpdatingInPlace = Boolean(existingFood && canUpdateInPlace);
+  const isSavingUpdatedCopy = Boolean(existingFood && !canUpdateInPlace);
+
   const [name, setName] = useState(draft.name ?? '');
   const [brand, setBrand] = useState(draft.brand ?? '');
-  const [barcode, setBarcode] = useState(draft.barcode ?? initialBarcode ?? '');
+  const [barcode, setBarcode] = useState(
+    draft.barcode ?? existingFood?.barcode ?? initialBarcode ?? '',
+  );
   const [servingDescription, setServingDescription] = useState(draft.serving_description ?? '');
   const [servingSizeG, setServingSizeG] = useState(numToStr(draft.serving_size_g));
   const [servingsPerPackage, setServingsPerPackage] = useState(
@@ -67,20 +78,29 @@ export function LabelReviewForm({
   const [fiber, setFiber] = useState(numToStr(draft.fiber_g));
   const [sugar, setSugar] = useState(numToStr(draft.sugar_g));
   const [addedSugar, setAddedSugar] = useState(numToStr(draft.added_sugar_g));
+  const [sugarAlcohols, setSugarAlcohols] = useState(
+    numToStr(draft.micronutrients?.sugar_alcohols),
+  );
+  const [allulose, setAllulose] = useState(numToStr(draft.micronutrients?.allulose));
+  const [fructose, setFructose] = useState(numToStr(draft.micronutrients?.fructose));
   const [saturatedFat, setSaturatedFat] = useState(numToStr(draft.saturated_fat_g));
   const [transFat, setTransFat] = useState(numToStr(draft.trans_fat_g));
   const [cholesterol, setCholesterol] = useState(numToStr(draft.cholesterol_mg));
   const [sodium, setSodium] = useState(numToStr(draft.sodium_mg));
 
   const [microRows, setMicroRows] = useState<MicroRow[]>(() =>
-    Object.entries(draft.micronutrients ?? {}).map(([key, value], index) => ({
-      id: index + 1,
-      key,
-      value: numToStr(value),
-    })),
+    Object.entries(draft.micronutrients ?? {})
+      .filter(([key]) => !CARB_COMPONENT_KEYS.has(key))
+      .map(([key, value], index) => ({
+        id: index + 1,
+        key,
+        value: numToStr(value),
+      })),
   );
   const [nextMicroId, setNextMicroId] = useState<number>(
-    () => Object.keys(draft.micronutrients ?? {}).length + 1,
+    () =>
+      Object.keys(draft.micronutrients ?? {}).filter((key) => !CARB_COMPONENT_KEYS.has(key))
+        .length + 1,
   );
 
   const [saving, setSaving] = useState(false);
@@ -133,20 +153,55 @@ export function LabelReviewForm({
       micronutrients[k] = v;
     }
 
+    const sugarAlcoholsVal = parseOptionalNumber(sugarAlcohols);
+    const alluloseVal = parseOptionalNumber(allulose);
+    const fructoseVal = parseOptionalNumber(fructose);
+    if (sugarAlcoholsVal !== null) micronutrients.sugar_alcohols = sugarAlcoholsVal;
+    if (alluloseVal !== null) micronutrients.allulose = alluloseVal;
+    if (fructoseVal !== null) micronutrients.fructose = fructoseVal;
+
     setSaving(true);
     try {
+      const servingSizeGVal = parseOptionalNumber(servingSizeG);
+      const servingDescVal = servingDescription.trim() || null;
+      const packageWeightGVal = parseOptionalNumber(packageWeightG);
+      const servingsPerPackageVal = parseOptionalNumber(servingsPerPackage);
+      const barcodeVal = barcode.trim() || existingFood?.barcode || null;
+
+      const portions: NonNullable<FoodCreateInput['portions']> = [
+        {
+          label: servingDescVal
+            ? servingDescVal
+            : servingSizeGVal
+              ? `1 serving (${servingSizeGVal}g)`
+              : '1 serving',
+          gram_weight: servingSizeGVal,
+          serving_multiplier: 1,
+          is_default: true,
+        },
+      ];
+
+      if (packageWeightGVal !== null || servingsPerPackageVal !== null) {
+        portions.push({
+          label: '1 package',
+          gram_weight: packageWeightGVal,
+          serving_multiplier: servingsPerPackageVal,
+          is_default: false,
+        });
+      }
+
       // Save using per-serving basis so Nutrition Facts values are preserved verbatim.
-      const saved = await createFood({
+      const payload: FoodCreateInput = {
         name: trimmedName,
         brand: brand.trim() || null,
-        barcode: barcode.trim() || null,
+        barcode: barcodeVal,
         source: 'gemini_label',
         basis_unit: 'serving',
         basis_amount: 1,
-        serving_size_g: parseOptionalNumber(servingSizeG),
-        serving_description: servingDescription.trim() || null,
-        package_weight_g: parseOptionalNumber(packageWeightG),
-        servings_per_package: parseOptionalNumber(servingsPerPackage),
+        serving_size_g: servingSizeGVal,
+        serving_description: servingDescVal,
+        package_weight_g: packageWeightGVal,
+        servings_per_package: servingsPerPackageVal,
         calories_kcal: caloriesVal,
         protein_g: proteinVal,
         carbs_g: carbsVal,
@@ -159,7 +214,13 @@ export function LabelReviewForm({
         cholesterol_mg: parseOptionalNumber(cholesterol),
         sodium_mg: parseOptionalNumber(sodium),
         micronutrients,
-      });
+        portions,
+      };
+
+      const saved =
+        existingFood && canUpdateInPlace
+          ? await updateFood(existingFood.id, payload)
+          : await createFood(payload);
       onSaved(saved);
     } catch (err) {
       if (err instanceof ApiError) {
@@ -182,10 +243,18 @@ export function LabelReviewForm({
       <div className="flex flex-wrap items-start justify-between gap-2 border-b border-zinc-200 pb-3 dark:border-zinc-800">
         <div>
           <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">
-            Review Nutrition Facts
+            {isUpdatingInPlace
+              ? 'Update Nutrition Facts'
+              : isSavingUpdatedCopy
+                ? 'Save Updated Nutrition Facts'
+                : 'Review Nutrition Facts'}
           </h2>
           <p className="text-xs text-zinc-500 dark:text-zinc-400">
-            Values are saved per 1 serving to match the label without rounding drift.
+            {isUpdatingInPlace
+              ? 'Updating your saved food in place.'
+              : isSavingUpdatedCopy
+                ? 'Saves an updated copy to your foods (used automatically for future scans and users you share with).'
+                : 'Values are saved per 1 serving to match the label without rounding drift.'}
           </p>
         </div>
       </div>
@@ -451,6 +520,51 @@ export function LabelReviewForm({
             />
           </div>
           <div>
+            <label htmlFor="label-sugar-alcohols" className={LABEL_CLASS}>
+              Sugar Alcohols (g)
+            </label>
+            <input
+              id="label-sugar-alcohols"
+              type="number"
+              step="any"
+              min="0"
+              value={sugarAlcohols}
+              onChange={(e) => setSugarAlcohols(e.target.value)}
+              placeholder="—"
+              className={`${INPUT_CLASS} tabular-nums`}
+            />
+          </div>
+          <div>
+            <label htmlFor="label-allulose" className={LABEL_CLASS}>
+              Allulose (g)
+            </label>
+            <input
+              id="label-allulose"
+              type="number"
+              step="any"
+              min="0"
+              value={allulose}
+              onChange={(e) => setAllulose(e.target.value)}
+              placeholder="—"
+              className={`${INPUT_CLASS} tabular-nums`}
+            />
+          </div>
+          <div>
+            <label htmlFor="label-fructose" className={LABEL_CLASS}>
+              Fructose (g)
+            </label>
+            <input
+              id="label-fructose"
+              type="number"
+              step="any"
+              min="0"
+              value={fructose}
+              onChange={(e) => setFructose(e.target.value)}
+              placeholder="—"
+              className={`${INPUT_CLASS} tabular-nums`}
+            />
+          </div>
+          <div>
             <label htmlFor="label-sat-fat" className={LABEL_CLASS}>
               Saturated Fat (g)
             </label>
@@ -586,7 +700,13 @@ export function LabelReviewForm({
           className="inline-flex items-center justify-center gap-2 rounded-md bg-emerald-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-60"
         >
           {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
-          <span>Save Food</span>
+          <span>
+            {isUpdatingInPlace
+              ? 'Update Food'
+              : isSavingUpdatedCopy
+                ? 'Save Updated Copy'
+                : 'Save Food'}
+          </span>
         </button>
       </div>
     </form>

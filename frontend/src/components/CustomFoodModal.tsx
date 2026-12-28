@@ -9,6 +9,7 @@ export interface CustomFoodModalProps {
   onClose: () => void;
   onCreated: (food: FoodDetail) => void;
   initialBarcode?: string;
+  initialName?: string;
 }
 
 function parseOptionalNonNegative(raw: string): number | null {
@@ -37,8 +38,9 @@ export function CustomFoodModal({
   onClose,
   onCreated,
   initialBarcode = '',
+  initialName = '',
 }: CustomFoodModalProps) {
-  const [name, setName] = useState('');
+  const [name, setName] = useState(initialName);
   const [brand, setBrand] = useState('');
   const [barcode, setBarcode] = useState(initialBarcode);
   const [basisUnit, setBasisUnit] = useState<'serving' | 'g'>('serving');
@@ -59,13 +61,16 @@ export function CustomFoodModal({
   const [transFat, setTransFat] = useState('');
   const [cholesterol, setCholesterol] = useState('');
   const [sodium, setSodium] = useState('');
+  const [sugarAlcohols, setSugarAlcohols] = useState('');
+  const [allulose, setAllulose] = useState('');
+  const [fructose, setFructose] = useState('');
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!isOpen) return;
-    setName('');
+    setName(initialName);
     setBrand('');
     setBarcode(initialBarcode);
     setBasisUnit('serving');
@@ -84,8 +89,11 @@ export function CustomFoodModal({
     setTransFat('');
     setCholesterol('');
     setSodium('');
+    setSugarAlcohols('');
+    setAllulose('');
+    setFructose('');
     setError(null);
-  }, [isOpen, initialBarcode]);
+  }, [isOpen, initialBarcode, initialName]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -141,6 +149,14 @@ export function CustomFoodModal({
       return;
     }
 
+    const micronutrients: Record<string, number> = {};
+    const saNum = parseOptionalNonNegative(sugarAlcohols);
+    const alluNum = parseOptionalNonNegative(allulose);
+    const frucNum = parseOptionalNonNegative(fructose);
+    if (saNum !== null) micronutrients.sugar_alcohols = saNum;
+    if (alluNum !== null) micronutrients.allulose = alluNum;
+    if (frucNum !== null) micronutrients.fructose = frucNum;
+
     setSubmitting(true);
     try {
       const created = await createFood({
@@ -165,6 +181,7 @@ export function CustomFoodModal({
         trans_fat_g: parseOptionalNonNegative(transFat),
         cholesterol_mg: parseOptionalNonNegative(cholesterol),
         sodium_mg: parseOptionalNonNegative(sodium),
+        micronutrients: Object.keys(micronutrients).length > 0 ? micronutrients : undefined,
       });
       onCreated(created);
     } catch (err) {
@@ -539,6 +556,51 @@ export function CustomFoodModal({
                     step="any"
                     value={sodium}
                     onChange={(e) => setSodium(e.target.value)}
+                    placeholder="0"
+                    className={`${INPUT_CLASS} tabular-nums`}
+                  />
+                </div>
+                <div>
+                  <label htmlFor="cf-sugar-alcohols" className={LABEL_CLASS}>
+                    Sugar Alcohols (g)
+                  </label>
+                  <input
+                    id="cf-sugar-alcohols"
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={sugarAlcohols}
+                    onChange={(e) => setSugarAlcohols(e.target.value)}
+                    placeholder="0"
+                    className={`${INPUT_CLASS} tabular-nums`}
+                  />
+                </div>
+                <div>
+                  <label htmlFor="cf-allulose" className={LABEL_CLASS}>
+                    Allulose (g)
+                  </label>
+                  <input
+                    id="cf-allulose"
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={allulose}
+                    onChange={(e) => setAllulose(e.target.value)}
+                    placeholder="0"
+                    className={`${INPUT_CLASS} tabular-nums`}
+                  />
+                </div>
+                <div>
+                  <label htmlFor="cf-fructose" className={LABEL_CLASS}>
+                    Fructose (g)
+                  </label>
+                  <input
+                    id="cf-fructose"
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={fructose}
+                    onChange={(e) => setFructose(e.target.value)}
                     placeholder="0"
                     className={`${INPUT_CLASS} tabular-nums`}
                   />

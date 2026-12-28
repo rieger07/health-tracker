@@ -42,6 +42,7 @@ class FoodLogEntry(BaseModel):
     calories_kcal: float
     protein_g: float
     carbs_g: float
+    net_carbs_g: float = 0.0
     fat_g: float
     fiber_g: float | None = None
     sugar_g: float | None = None
@@ -58,6 +59,10 @@ class DailyTotalsOut(BaseModel):
     calories_kcal: float
     protein_g: float
     carbs_g: float
+    net_carbs_g: float = 0.0
+    sugar_alcohols_g: float = 0.0
+    allulose_g: float = 0.0
+    fructose_g: float = 0.0
     fat_g: float
     fiber_g: float
     sugar_g: float
@@ -111,6 +116,7 @@ class DailySummaryPoint(BaseModel):
     calories_kcal: float
     protein_g: float
     carbs_g: float
+    net_carbs_g: float = 0.0
     fat_g: float
     fiber_g: float
     entry_count: int

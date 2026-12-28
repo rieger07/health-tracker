@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import desc, func, or_, select, text
@@ -22,8 +23,20 @@ from app.schemas.foods import (
 )
 from app.services.auth import get_current_user
 from app.services.nutrients import compute_percent_dv, get_nutrient_map_by_key
+from app.services.sharing import get_owner_names_map, get_shared_owner_ids
 
 router = APIRouter(prefix="/foods", tags=["foods"])
+
+SourceGroup = Literal["mine", "shared", "usda", "packaged"]
+
+_PORTION_REFRESH_FIELDS = (
+    "serving_size_g",
+    "serving_description",
+    "package_weight_g",
+    "servings_per_package",
+    "basis_unit",
+    "basis_amount",
+)
 
 ALLOWED_USER_CREATE_SOURCES = {"custom", "gemini_label"}
 
@@ -36,20 +49,161 @@ _SOURCE_RANK: dict[str, int] = {
     "open_food_facts": 5,
 }
 
+_STOP_WORDS = frozenset({"and", "with", "of", "in", "the", "a", "or", "for", "to"})
+
+_CULINARY_ALIASES: dict[str, str] = {
+    "prime rib": '("prime"* "rib"*) OR ("beef"* "rib"* "roast"*)',
+    "ribeye": '("ribeye"*) OR ("rib"* "eye"*)',
+    "rib eye": '("ribeye"*) OR ("rib"* "eye"*)',
+    "strip steak": '("strip"* "steak"*) OR ("beef"* "short"* "loin"*)',
+    "ny strip": '("strip"* "steak"*) OR ("beef"* "short"* "loin"*)',
+    "filet mignon": '("filet"* "mignon"*) OR ("beef"* "tenderloin"*)',
+    "ground beef": '("ground"* "beef"*) OR ("hamburger"*)',
+    "hamburger": '("ground"* "beef"*) OR ("hamburger"*)',
+    "bell pepper": '("bell"* "pepper"*) OR ("peppers"* "sweet"*)',
+    "green onion": '("green"* "onion"*) OR ("onions"* "spring"*) OR ("scallion"*)',
+    "scallion": '("green"* "onion"*) OR ("onions"* "spring"*) OR ("scallion"*)',
+    "cilantro": '("cilantro"*) OR ("coriander"* "leaves"*)',
+    "heavy cream": '("heavy"* "cream"*) OR ("cream"* "fluid"* "heavy"*)',
+    "mac and cheese": '("mac"* "cheese"*) OR ("macaroni"* "cheese"*)',
+    "mac n cheese": '("mac"* "cheese"*) OR ("macaroni"* "cheese"*)',
+}
+
+
+def _tokenize(raw_query: str) -> list[str]:
+    return re.findall(r"[A-Za-z0-9]+", raw_query.lower())
+
+
+def _singularize_token(token: str) -> str | None:
+    if len(token) <= 3 or token.endswith(("ss", "us", "is")):
+        return None
+    if len(token) > 4 and token.endswith("ies"):
+        return token[:-3] + "y"
+    if len(token) > 4 and token.endswith("oes"):
+        return token[:-2]
+    if len(token) > 4 and token.endswith("es") and token[:-2].endswith(("sh", "ch", "x", "z")):
+        return token[:-2]
+    if token.endswith("s"):
+        return token[:-1]
+    return None
+
+
+def _token_variants(token: str) -> list[str]:
+    variants = [token]
+    singular = _singularize_token(token)
+    if singular and singular != token:
+        variants.append(singular)
+    return variants
+
+
+def _token_fts_clause(token: str) -> str:
+    variants = _token_variants(token)
+    if len(variants) == 1:
+        return f'"{variants[0]}"*'
+    inner = " OR ".join(f'"{v}"*' for v in variants)
+    return f"({inner})"
+
+
+def _lookup_culinary_alias(tokens: list[str]) -> str | None:
+    raw_phrase = " ".join(tokens)
+    if raw_phrase in _CULINARY_ALIASES:
+        return _CULINARY_ALIASES[raw_phrase]
+    singular_phrase = " ".join(_singularize_token(t) or t for t in tokens)
+    if singular_phrase in _CULINARY_ALIASES:
+        return _CULINARY_ALIASES[singular_phrase]
+    return None
+
 
 def sanitize_fts_query(raw_query: str) -> str:
-    """Convert free-text user input into a safe FTS5 MATCH prefix query."""
-    tokens = re.findall(r"[A-Za-z0-9]+", raw_query)
+    """Convert free-text user input into a safe expanded FTS5 MATCH query."""
+    tokens = _tokenize(raw_query)
     if not tokens:
         return ""
-    return " ".join(f'"{token}"*' for token in tokens)
+    alias = _lookup_culinary_alias(tokens)
+    if alias is not None:
+        return alias
+    meaningful = [t for t in tokens if t not in _STOP_WORDS] or tokens
+    return " ".join(_token_fts_clause(token) for token in meaningful)
 
 
-def _visible_food_condition(user_id: int):
+def _build_relaxed_or_query(tokens: list[str]) -> str:
+    meaningful = [t for t in tokens if t not in _STOP_WORDS]
+    if len(meaningful) < 2:
+        return ""
+    return " OR ".join(_token_fts_clause(token) for token in meaningful)
+
+
+def _visible_food_condition(user_id: int, shared_owner_ids: list[int]):
+    if shared_owner_ids:
+        return or_(
+            Food.owner_user_id.is_(None),
+            Food.owner_user_id == user_id,
+            Food.owner_user_id.in_(shared_owner_ids),
+        )
     return or_(Food.owner_user_id.is_(None), Food.owner_user_id == user_id)
 
 
-def _build_food_detail(db: Session, food: Food) -> FoodDetail:
+def _apply_source_group_orm(
+    stmt,
+    source_group: SourceGroup | None,
+    user_id: int,
+    shared_owner_ids: list[int],
+):
+    if source_group == "mine":
+        return stmt.where(
+            Food.owner_user_id == user_id,
+            Food.source.in_(("recipe", "custom", "gemini_label")),
+        )
+    if source_group == "shared":
+        return stmt.where(Food.owner_user_id.in_(shared_owner_ids))
+    if source_group == "usda":
+        return stmt.where(Food.source.in_(("usda_foundation", "usda_sr_legacy")))
+    if source_group == "packaged":
+        return stmt.where(Food.source.in_(("open_food_facts", "gemini_label")))
+    return stmt
+
+
+def _source_group_sql_clause(
+    source_group: SourceGroup | None,
+    shared_owner_ids: list[int],
+) -> str:
+    if source_group == "mine":
+        return "AND f.owner_user_id = :user_id AND f.source IN ('recipe', 'custom', 'gemini_label')"
+    if source_group == "shared":
+        shared_csv = ", ".join(str(int(uid)) for uid in shared_owner_ids)
+        return f"AND f.owner_user_id IN ({shared_csv})"
+    if source_group == "usda":
+        return "AND f.source IN ('usda_foundation', 'usda_sr_legacy')"
+    if source_group == "packaged":
+        return "AND f.source IN ('open_food_facts', 'gemini_label')"
+    return ""
+
+
+def _build_food_summaries(
+    db: Session,
+    foods: list[Food],
+    viewer_user_id: int,
+) -> list[FoodSummary]:
+    other_owner_ids = {
+        int(f.owner_user_id)
+        for f in foods
+        if f.owner_user_id is not None and f.owner_user_id != viewer_user_id
+    }
+    owner_names = get_owner_names_map(db, other_owner_ids) if other_owner_ids else {}
+    summaries: list[FoodSummary] = []
+    for f in foods:
+        summary = FoodSummary.model_validate(f)
+        if f.owner_user_id is not None and f.owner_user_id != viewer_user_id:
+            summary.owner_name = owner_names.get(int(f.owner_user_id))
+        summaries.append(summary)
+    return summaries
+
+
+def _build_food_detail(
+    db: Session,
+    food: Food,
+    viewer_user_id: int | None = None,
+) -> FoodDetail:
     micronutrients: list[NutrientAmount] = []
     for fn in sorted(food.nutrient_values, key=lambda item: item.nutrient.name):
         nutrient = fn.nutrient
@@ -69,7 +223,14 @@ def _build_food_detail(db: Session, food: Food) -> FoodDetail:
     if food.source == "recipe":
         recipe_id = db.scalar(select(Recipe.id).where(Recipe.food_id == food.id))
 
+    owner_name: str | None = None
+    if food.owner_user_id is not None and food.owner_user_id != viewer_user_id:
+        owner_name = get_owner_names_map(db, [int(food.owner_user_id)]).get(
+            int(food.owner_user_id)
+        )
+
     detail = FoodDetail.model_validate(food)
+    detail.owner_name = owner_name
     detail.micronutrients = micronutrients
     detail.recipe_id = recipe_id
     return detail
@@ -157,14 +318,60 @@ def _apply_micronutrients(
         )
 
 
+def _run_fts_query(
+    db: Session,
+    match_query: str,
+    user_id: int,
+    shared_owner_ids: list[int],
+    source: FoodSource | None,
+    source_group: SourceGroup | None,
+):
+    params: dict[str, object] = {
+        "match_query": match_query,
+        "user_id": user_id,
+    }
+    visibility_clause = "(f.owner_user_id IS NULL OR f.owner_user_id = :user_id"
+    if shared_owner_ids:
+        shared_csv = ", ".join(str(int(uid)) for uid in shared_owner_ids)
+        visibility_clause += f" OR f.owner_user_id IN ({shared_csv})"
+    visibility_clause += ")"
+
+    source_clause = ""
+    if source is not None:
+        source_clause = "AND f.source = :source"
+        params["source"] = source
+    group_clause = _source_group_sql_clause(source_group, shared_owner_ids)
+
+    sql = text(
+        f"""
+        SELECT f.id, bm25(foods_fts, 0.0, 10.0, 3.0, 1.0) AS bm25_score
+        FROM foods_fts
+        JOIN foods f ON f.id = CAST(foods_fts.food_id AS INTEGER)
+        WHERE foods_fts MATCH :match_query
+          AND f.is_archived = 0
+          AND {visibility_clause}
+          {source_clause}
+          {group_clause}
+        ORDER BY bm25(foods_fts, 0.0, 10.0, 3.0, 1.0)
+        LIMIT 400
+        """
+    )
+    return db.execute(sql, params).all()
+
+
 def _search_foods_impl(
     db: Session,
     current_user: User,
     q: str,
     source: FoodSource | None,
+    source_group: SourceGroup | None,
     limit: int,
     offset: int,
 ) -> list[FoodSummary]:
+    shared_owner_ids = get_shared_owner_ids(db, current_user.id)
+    if source_group == "shared" and not shared_owner_ids:
+        return []
+
     cleaned_q = q.strip()
     if not cleaned_q:
         # Recent logs first (distinct food_id ordered by latest created_at desc)
@@ -175,13 +382,16 @@ def _search_foods_impl(
                 FoodLog.user_id == current_user.id,
                 FoodLog.food_id.is_not(None),
                 Food.is_archived.is_(False),
-                _visible_food_condition(current_user.id),
+                _visible_food_condition(current_user.id, shared_owner_ids),
             )
             .group_by(FoodLog.food_id)
             .order_by(desc("last_used"))
         )
         if source is not None:
             recent_stmt = recent_stmt.where(Food.source == source)
+        recent_stmt = _apply_source_group_orm(
+            recent_stmt, source_group, current_user.id, shared_owner_ids
+        )
 
         recent_rows = db.execute(recent_stmt.offset(offset).limit(limit)).all()
         if recent_rows:
@@ -190,78 +400,87 @@ def _search_foods_impl(
                 f.id: f
                 for f in db.scalars(select(Food).where(Food.id.in_(ordered_ids))).all()
             }
-            return [
-                FoodSummary.model_validate(foods_by_id[fid])
-                for fid in ordered_ids
-                if fid in foods_by_id
+            ordered_foods = [
+                foods_by_id[fid] for fid in ordered_ids if fid in foods_by_id
             ]
+            return _build_food_summaries(db, ordered_foods, current_user.id)
 
-        # Fallback to popular starter foods when user has no logs yet
-        if offset > 0:
-            return []
+        # Fallback to popular starter/visible foods when user has no matching logs yet
         fallback_stmt = select(Food).where(
             Food.is_archived.is_(False),
-            _visible_food_condition(current_user.id),
+            _visible_food_condition(current_user.id, shared_owner_ids),
         )
         if source is not None:
             fallback_stmt = fallback_stmt.where(Food.source == source)
+        fallback_stmt = _apply_source_group_orm(
+            fallback_stmt, source_group, current_user.id, shared_owner_ids
+        )
         candidates = db.scalars(fallback_stmt).all()
         candidates_sorted = sorted(
             candidates,
             key=lambda f: (_SOURCE_RANK.get(f.source, 99), f.name.lower()),
         )
-        return [
-            FoodSummary.model_validate(f)
-            for f in candidates_sorted[offset : offset + limit]
-        ]
+        return _build_food_summaries(
+            db, candidates_sorted[offset : offset + limit], current_user.id
+        )
 
+    tokens = _tokenize(cleaned_q)
     fts_query = sanitize_fts_query(cleaned_q)
-    if not fts_query:
+    if not fts_query or not tokens:
         return []
 
-    params: dict[str, object] = {
-        "match_query": fts_query,
-        "user_id": current_user.id,
-    }
-    source_clause = ""
-    if source is not None:
-        source_clause = "AND f.source = :source"
-        params["source"] = source
-
-    sql = text(
-        f"""
-        SELECT f.id, bm25(foods_fts) AS bm25_score
-        FROM foods_fts
-        JOIN foods f ON f.id = CAST(foods_fts.food_id AS INTEGER)
-        WHERE foods_fts MATCH :match_query
-          AND f.is_archived = 0
-          AND (f.owner_user_id IS NULL OR f.owner_user_id = :user_id)
-          {source_clause}
-        LIMIT 250
-        """
+    matches = _run_fts_query(
+        db, fts_query, current_user.id, shared_owner_ids, source, source_group
     )
-    matches = db.execute(sql, params).all()
+    if not matches:
+        relaxed_query = _build_relaxed_or_query(tokens)
+        if relaxed_query:
+            matches = _run_fts_query(
+                db,
+                relaxed_query,
+                current_user.id,
+                shared_owner_ids,
+                source,
+                source_group,
+            )
     if not matches:
         return []
 
     score_by_id = {int(row.id): float(row.bm25_score) for row in matches}
     foods = db.scalars(select(Food).where(Food.id.in_(score_by_id.keys()))).all()
     q_lower = cleaned_q.lower()
+    meaningful_tokens = [t for t in tokens if t not in _STOP_WORDS] or tokens
+    variant_groups = [_token_variants(t) for t in meaningful_tokens]
 
-    def _rank_key(food: Food) -> tuple[int, int, float, int, str]:
+    def _rank_key(food: Food) -> tuple[int, int, int, float, int, str]:
         name_lower = food.name.lower()
-        source_rank = _SOURCE_RANK.get(food.source, 99)
+        name_words = re.findall(r"[a-z0-9]+", name_lower)
+        matched_name_token_count = sum(
+            1
+            for group in variant_groups
+            if any(
+                any(word.startswith(variant) for word in name_words)
+                for variant in group
+            )
+        )
+        all_tokens_in_name = matched_name_token_count == len(variant_groups)
+
         if name_lower == q_lower:
             match_tier = 0
         elif name_lower.startswith(q_lower):
             match_tier = 1
         elif q_lower in name_lower:
             match_tier = 2
-        else:
+        elif all_tokens_in_name:
             match_tier = 3
+        else:
+            match_tier = 4
+
+        source_rank = _SOURCE_RANK.get(food.source, 99)
         return (
-            source_rank,
             match_tier,
+            -matched_name_token_count,
+            source_rank,
             score_by_id.get(food.id, 0.0),
             len(food.name),
             name_lower,
@@ -269,31 +488,33 @@ def _search_foods_impl(
 
     ranked = sorted(foods, key=_rank_key)
     page = ranked[offset : offset + limit]
-    return [FoodSummary.model_validate(f) for f in page]
+    return _build_food_summaries(db, page, current_user.id)
 
 
 @router.get("/search", response_model=list[FoodSummary])
 def search_foods(
     q: str = Query(default=""),
     source: FoodSource | None = Query(default=None),
+    source_group: SourceGroup | None = Query(default=None),
     limit: int = Query(default=25, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> list[FoodSummary]:
-    return _search_foods_impl(db, current_user, q, source, limit, offset)
+    return _search_foods_impl(db, current_user, q, source, source_group, limit, offset)
 
 
 @router.get("", response_model=list[FoodSummary])
 def list_foods(
     q: str = Query(default=""),
     source: FoodSource | None = Query(default=None),
+    source_group: SourceGroup | None = Query(default=None),
     limit: int = Query(default=25, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> list[FoodSummary]:
-    return _search_foods_impl(db, current_user, q, source, limit, offset)
+    return _search_foods_impl(db, current_user, q, source, source_group, limit, offset)
 
 
 @router.get("/{food_id}", response_model=FoodDetail)
@@ -309,11 +530,13 @@ def get_food(
             detail="Food not found",
         )
     if food.owner_user_id is not None and food.owner_user_id != current_user.id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Food not found",
-        )
-    return _build_food_detail(db, food)
+        shared_owner_ids = get_shared_owner_ids(db, current_user.id)
+        if food.owner_user_id not in shared_owner_ids or food.is_archived:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Food not found",
+            )
+    return _build_food_detail(db, food, viewer_user_id=current_user.id)
 
 
 @router.post("", response_model=FoodDetail, status_code=status.HTTP_201_CREATED)
@@ -364,7 +587,7 @@ def create_food(
 
     created = _load_food_with_relations(db, food.id)
     assert created is not None
-    return _build_food_detail(db, created)
+    return _build_food_detail(db, created, viewer_user_id=current_user.id)
 
 
 @router.put("/{food_id}", response_model=FoodDetail)
@@ -392,10 +615,21 @@ def update_food(
             detail="You do not have permission to edit this food",
         )
 
+    if (
+        payload.source is not None
+        and food.owner_user_id is not None
+        and payload.source not in ALLOWED_USER_CREATE_SOURCES
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Source '{payload.source}' is not allowed when updating a user-owned food",
+        )
+
     update_data = payload.model_dump(
         exclude_unset=True,
         exclude={"portions", "micronutrients"},
     )
+    serving_or_package_changed = False
     for field_name, field_value in update_data.items():
         if field_name in ("name", "brand", "category", "barcode") and isinstance(
             field_value, str
@@ -406,12 +640,23 @@ def update_food(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="Food name must not be empty",
                 )
+        if field_name in _PORTION_REFRESH_FIELDS and getattr(food, field_name) != field_value:
+            serving_or_package_changed = True
         setattr(food, field_name, field_value)
 
     if payload.portions is not None:
         food.portions.clear()
         db.flush()
         _apply_portions(db, food, payload.portions, auto_defaults=False)
+    elif serving_or_package_changed:
+        kept_portions = [
+            p
+            for p in food.portions
+            if not p.is_default and "package" not in p.label.lower()
+        ]
+        food.portions = kept_portions
+        db.flush()
+        _apply_portions(db, food, None, auto_defaults=True)
 
     if payload.micronutrients is not None:
         food.nutrient_values.clear()
@@ -423,7 +668,7 @@ def update_food(
 
     updated = _load_food_with_relations(db, food.id)
     assert updated is not None
-    return _build_food_detail(db, updated)
+    return _build_food_detail(db, updated, viewer_user_id=current_user.id)
 
 
 @router.delete("/{food_id}", status_code=status.HTTP_204_NO_CONTENT)

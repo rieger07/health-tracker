@@ -14,6 +14,7 @@ interface MetricBarConfig {
   barClass: string;
   overBarClass?: string;
   isLimit?: boolean;
+  sublabel?: string;
 }
 
 function formatMetric(value: number, unit: string): string {
@@ -41,6 +42,8 @@ export function MacroRings({ totals, goals }: MacroRingsProps) {
       ? 'stroke-emerald-500 dark:stroke-emerald-400'
       : 'stroke-emerald-600 dark:stroke-emerald-500';
 
+  const isNetCarbs = goals.carb_mode === 'net';
+
   const metrics: MetricBarConfig[] = [
     {
       key: 'protein',
@@ -52,11 +55,12 @@ export function MacroRings({ totals, goals }: MacroRingsProps) {
     },
     {
       key: 'carbs',
-      label: 'Carbs',
-      value: totals.carbs_g,
+      label: isNetCarbs ? 'Net Carbs' : 'Carbs',
+      value: isNetCarbs ? totals.net_carbs_g : totals.carbs_g,
       goal: goals.carbs_g,
       unit: 'g',
       barClass: 'bg-sky-600 dark:bg-sky-500',
+      sublabel: isNetCarbs ? `Total: ${formatMetric(totals.carbs_g, 'g')} g` : undefined,
     },
     {
       key: 'fat',
@@ -192,6 +196,11 @@ export function MacroRings({ totals, goals }: MacroRingsProps) {
                   style={{ width: `${clamped}%` }}
                 />
               </div>
+              {metric.sublabel && (
+                <p className="tabular-nums text-[10px] text-zinc-400 dark:text-zinc-500">
+                  {metric.sublabel}
+                </p>
+              )}
             </div>
           );
         })}

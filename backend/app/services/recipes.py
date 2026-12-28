@@ -5,13 +5,14 @@ from collections import deque
 from datetime import datetime, timezone
 
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.database import delete_food_fts, sync_food_fts
 from app.models.food import Food, FoodNutrient, FoodPortion, Nutrient
 from app.models.recipe import Recipe, RecipeIngredient
 from app.models.user import User
+from app.services.sharing import get_owner_names_map, get_shared_owner_ids
 from app.schemas.recipes import (
     RecipeCreateIn,
     RecipeDetail,
@@ -66,6 +67,7 @@ def get_accessible_food(
     user: User,
     *,
     reject_archived: bool = True,
+    shared_owner_ids: set[int] | None = None,
 ) -> Food:
     food = db.scalar(
         select(Food)
@@ -81,10 +83,16 @@ def get_accessible_food(
             detail=f"Food {food_id} not found",
         )
     if food.owner_user_id is not None and food.owner_user_id != user.id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Food {food_id} not found",
+        allowed_shared = (
+            shared_owner_ids
+            if shared_owner_ids is not None
+            else set(get_shared_owner_ids(db, user.id))
         )
+        if food.owner_user_id not in allowed_shared:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Food {food_id} not found",
+            )
     if reject_archived and food.is_archived:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -286,19 +294,33 @@ def _load_recipe_full(db: Session, recipe_id: int) -> Recipe | None:
     )
 
 
-def _get_user_recipe(db: Session, recipe_id: int, user: User) -> Recipe:
+def _get_recipe_for_viewer(
+    db: Session,
+    recipe_id: int,
+    user: User,
+    *,
+    require_owner: bool = False,
+) -> Recipe:
     recipe = _load_recipe_full(db, recipe_id)
     if recipe is None or recipe.food is None or recipe.food.is_archived:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Recipe not found",
         )
-    if recipe.owner_user_id != user.id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Recipe not found",
-        )
-    return recipe
+    if recipe.owner_user_id == user.id:
+        return recipe
+    shared_owner_ids = set(get_shared_owner_ids(db, user.id))
+    if recipe.owner_user_id in shared_owner_ids:
+        if require_owner:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You do not have permission to modify this recipe",
+            )
+        return recipe
+    raise HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail="Recipe not found",
+    )
 
 
 def _check_no_cycle(
@@ -609,11 +631,21 @@ def _compute_recipe_totals_for_response(
     return build_macros(total_factor), build_macros(per_serving_factor), total_micros, per_serving_micros
 
 
-def serialize_recipe_summary(recipe: Recipe) -> RecipeSummary:
+def serialize_recipe_summary(
+    recipe: Recipe,
+    *,
+    viewer_user_id: int | None = None,
+    owner_names: dict[int, str] | None = None,
+) -> RecipeSummary:
     total_macros, per_serving, _t_micro, _s_micro = _compute_recipe_totals_for_response(recipe)
+    is_owner = True if viewer_user_id is None else (recipe.owner_user_id == viewer_user_id)
+    owner_name = None if is_owner else (owner_names or {}).get(recipe.owner_user_id)
     return RecipeSummary(
         id=recipe.id,
         food_id=recipe.food_id,
+        owner_user_id=recipe.owner_user_id,
+        owner_name=owner_name,
+        is_owner=is_owner,
         name=recipe.food.name,
         servings_yield=recipe.servings_yield,
         total_cooked_weight_g=recipe.total_cooked_weight_g,
@@ -625,10 +657,17 @@ def serialize_recipe_summary(recipe: Recipe) -> RecipeSummary:
     )
 
 
-def serialize_recipe_detail(recipe: Recipe) -> RecipeDetail:
+def serialize_recipe_detail(
+    recipe: Recipe,
+    *,
+    viewer_user_id: int | None = None,
+    owner_names: dict[int, str] | None = None,
+) -> RecipeDetail:
     total_macros, per_serving, total_micros, per_serving_micros = (
         _compute_recipe_totals_for_response(recipe)
     )
+    is_owner = True if viewer_user_id is None else (recipe.owner_user_id == viewer_user_id)
+    owner_name = None if is_owner else (owner_names or {}).get(recipe.owner_user_id)
     ingredient_outs: list[RecipeIngredientOut] = []
     for ing in sorted(recipe.ingredients, key=lambda x: x.sort_order):
         ing_food = ing.ingredient_food
@@ -657,6 +696,9 @@ def serialize_recipe_detail(recipe: Recipe) -> RecipeDetail:
     return RecipeDetail(
         id=recipe.id,
         food_id=recipe.food_id,
+        owner_user_id=recipe.owner_user_id,
+        owner_name=owner_name,
+        is_owner=is_owner,
         name=recipe.food.name,
         instructions=recipe.instructions,
         servings_yield=recipe.servings_yield,
@@ -682,8 +724,15 @@ def _validate_and_build_ingredients(
     user: User,
 ) -> list[RecipeIngredient]:
     built: list[RecipeIngredient] = []
+    shared_ids = set(get_shared_owner_ids(db, user.id))
     for idx, item in enumerate(items):
-        ing_food = get_accessible_food(db, item.ingredient_food_id, user, reject_archived=True)
+        ing_food = get_accessible_food(
+            db,
+            item.ingredient_food_id,
+            user,
+            reject_archived=True,
+            shared_owner_ids=shared_ids,
+        )
         resolved_grams, basis_factor, _label = resolve_food_unit(
             db,
             ing_food,
@@ -712,6 +761,12 @@ def _validate_and_build_ingredients(
 
 
 def list_recipes(db: Session, user: User) -> list[RecipeSummary]:
+    shared_owner_ids = get_shared_owner_ids(db, user.id)
+    visibility = (
+        or_(Recipe.owner_user_id == user.id, Recipe.owner_user_id.in_(shared_owner_ids))
+        if shared_owner_ids
+        else (Recipe.owner_user_id == user.id)
+    )
     recipes = list(
         db.scalars(
             select(Recipe)
@@ -723,18 +778,30 @@ def list_recipes(db: Session, user: User) -> list[RecipeSummary]:
                 selectinload(Recipe.ingredients),
             )
             .where(
-                Recipe.owner_user_id == user.id,
+                visibility,
                 Food.is_archived.is_(False),
             )
             .order_by(Recipe.updated_at.desc(), Recipe.id.desc())
         )
     )
-    return [serialize_recipe_summary(r) for r in recipes]
+    owner_names = get_owner_names_map(
+        db,
+        {r.owner_user_id for r in recipes if r.owner_user_id != user.id},
+    )
+    return [
+        serialize_recipe_summary(r, viewer_user_id=user.id, owner_names=owner_names)
+        for r in recipes
+    ]
 
 
 def get_recipe_detail(db: Session, recipe_id: int, user: User) -> RecipeDetail:
-    recipe = _get_user_recipe(db, recipe_id, user)
-    return serialize_recipe_detail(recipe)
+    recipe = _get_recipe_for_viewer(db, recipe_id, user, require_owner=False)
+    owner_names = (
+        get_owner_names_map(db, (recipe.owner_user_id,))
+        if recipe.owner_user_id != user.id
+        else {}
+    )
+    return serialize_recipe_detail(recipe, viewer_user_id=user.id, owner_names=owner_names)
 
 
 def create_recipe(db: Session, payload: RecipeCreateIn, user: User) -> RecipeDetail:
@@ -783,7 +850,7 @@ def create_recipe(db: Session, payload: RecipeCreateIn, user: User) -> RecipeDet
 
     refreshed = _load_recipe_full(db, recipe.id)
     assert refreshed is not None
-    return serialize_recipe_detail(refreshed)
+    return serialize_recipe_detail(refreshed, viewer_user_id=user.id)
 
 
 def update_recipe(
@@ -792,7 +859,7 @@ def update_recipe(
     payload: RecipeUpdateIn,
     user: User,
 ) -> RecipeDetail:
-    recipe = _get_user_recipe(db, recipe_id, user)
+    recipe = _get_recipe_for_viewer(db, recipe_id, user, require_owner=True)
 
     name = payload.name.strip()
     if not name:
@@ -829,11 +896,11 @@ def update_recipe(
 
     refreshed = _load_recipe_full(db, recipe.id)
     assert refreshed is not None
-    return serialize_recipe_detail(refreshed)
+    return serialize_recipe_detail(refreshed, viewer_user_id=user.id)
 
 
 def delete_recipe(db: Session, recipe_id: int, user: User) -> None:
-    recipe = _get_user_recipe(db, recipe_id, user)
+    recipe = _get_recipe_for_viewer(db, recipe_id, user, require_owner=True)
     recipe.food.is_archived = True
     recipe.food.updated_at = utcnow()
     delete_food_fts(db, recipe.food.id)

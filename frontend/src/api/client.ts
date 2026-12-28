@@ -18,6 +18,8 @@ import type {
   RecipeSummary,
   RecipeWriteInput,
   RegisterInput,
+  SharingListOut,
+  ShareToggleOut,
   UpdateProfileInput,
   UsdaImportStatus,
   User,
@@ -169,7 +171,9 @@ export function updateGoals(input: Omit<UserGoals, 'id' | 'effective_from'>): Pr
 export interface FoodSearchParams {
   q?: string;
   source?: FoodSource;
+  source_group?: 'mine' | 'shared' | 'usda' | 'packaged';
   limit?: number;
+  offset?: number;
 }
 
 export function searchFoods(params: FoodSearchParams = {}): Promise<FoodSummary[]> {
@@ -310,5 +314,17 @@ export function fetchUsdaImportStatus(): Promise<UsdaImportStatus> {
 export function startUsdaImport(): Promise<UsdaImportStatus> {
   return apiFetch<UsdaImportStatus>('/api/admin/import-usda', {
     method: 'POST',
+  });
+}
+
+// Sharing
+export function fetchSharing(): Promise<SharingListOut> {
+  return apiFetch<SharingListOut>('/api/sharing');
+}
+
+export function updateSharing(targetUserId: number, enabled: boolean): Promise<ShareToggleOut> {
+  return apiFetch<ShareToggleOut>(`/api/sharing/${targetUserId}`, {
+    method: 'PUT',
+    body: JSON.stringify({ enabled }),
   });
 }

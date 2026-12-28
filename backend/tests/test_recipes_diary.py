@@ -725,3 +725,347 @@ def test_multi_user_isolation(client: TestClient, db_session: Session) -> None:
 
     assert client.get("/api/weight?days=90").json()["entries"] == []
     assert client.delete(f"/api/weight/{wa_id}").status_code in (403, 404)
+
+
+def test_shared_recipes_and_foods_read_only_and_private_diaries(
+    client: TestClient, db_session: Session
+) -> None:
+    # Register Alice (User A)
+    r_a = client.post(
+        "/api/auth/register",
+        json={"email": "alice_share@example.com", "display_name": "Alice", "password": "password123"},
+    )
+    assert r_a.status_code == 201
+    alice_id = r_a.json()["id"]
+
+    # Register Bob (User B)
+    r_b = client.post(
+        "/api/auth/register",
+        json={"email": "bob_share@example.com", "display_name": "Bob", "password": "password123"},
+    )
+    assert r_b.status_code == 201
+    bob_id = r_b.json()["id"]
+
+    # Log back in as Alice and create a private food + recipe + diary log + weight log.
+    assert (
+        client.post(
+            "/api/auth/login",
+            json={"email": "alice_share@example.com", "password": "password123"},
+        ).status_code
+        == 200
+    )
+
+    alice_sauce = Food(
+        owner_user_id=alice_id,
+        source="custom",
+        name="Alice Secret Sauce",
+        basis_unit="g",
+        basis_amount=100.0,
+        calories_kcal=120.0,
+        protein_g=2.0,
+        carbs_g=10.0,
+        fat_g=8.0,
+    )
+    db_session.add(alice_sauce)
+    db_session.commit()
+    db_session.refresh(alice_sauce)
+
+    ra_resp = client.post(
+        "/api/recipes",
+        json={
+            "name": "Alice Pasta Bake",
+            "servings_yield": 2,
+            "ingredients": [
+                {"ingredient_food_id": alice_sauce.id, "quantity": 200, "unit_type": "g"}
+            ],
+        },
+    )
+    assert ra_resp.status_code == 201, ra_resp.text
+    ra = ra_resp.json()
+    assert ra["owner_user_id"] == alice_id
+    assert ra["owner_name"] is None
+    assert ra["is_owner"] is True
+    assert ra["per_serving"]["calories_kcal"] == pytest.approx(120.0)
+
+    today = date.today().isoformat()
+    alice_log = client.post(
+        "/api/logs",
+        json={
+            "log_date": today,
+            "meal_slot": "dinner",
+            "food_id": ra["food_id"],
+            "quantity": 1,
+            "unit_type": "serving",
+        },
+    )
+    assert alice_log.status_code == 201
+    alice_log_id = alice_log.json()["id"]
+
+    alice_weight = client.post("/api/weight", json={"log_date": today, "weight_kg": 62.5})
+    assert alice_weight.status_code == 200
+    alice_weight_id = alice_weight.json()["id"]
+
+    # Alice enables sharing with Bob.
+    share_resp = client.put(f"/api/sharing/{bob_id}", json={"enabled": True})
+    assert share_resp.status_code == 200
+    assert share_resp.json() == {"target_user_id": bob_id, "enabled": True}
+
+    # Log in as Bob.
+    assert (
+        client.post(
+            "/api/auth/login",
+            json={"email": "bob_share@example.com", "password": "password123"},
+        ).status_code
+        == 200
+    )
+
+    # Bob lists & views Alice's shared recipe.
+    bob_list = client.get("/api/recipes")
+    assert bob_list.status_code == 200
+    assert len(bob_list.json()) == 1
+    shared_summary = bob_list.json()[0]
+    assert shared_summary["id"] == ra["id"]
+    assert shared_summary["owner_user_id"] == alice_id
+    assert shared_summary["owner_name"] == "Alice"
+    assert shared_summary["is_owner"] is False
+
+    bob_detail = client.get(f"/api/recipes/{ra['id']}")
+    assert bob_detail.status_code == 200
+    assert bob_detail.json()["owner_user_id"] == alice_id
+    assert bob_detail.json()["owner_name"] == "Alice"
+    assert bob_detail.json()["is_owner"] is False
+
+    # Bob can log Alice's shared recipe AND shared food to his own diary.
+    log_shared_recipe = client.post(
+        "/api/logs",
+        json={
+            "log_date": today,
+            "meal_slot": "lunch",
+            "food_id": ra["food_id"],
+            "quantity": 1,
+            "unit_type": "serving",
+        },
+    )
+    assert log_shared_recipe.status_code == 201
+    assert log_shared_recipe.json()["calories_kcal"] == pytest.approx(120.0)
+
+    log_shared_food = client.post(
+        "/api/logs",
+        json={
+            "log_date": today,
+            "meal_slot": "snack",
+            "food_id": alice_sauce.id,
+            "quantity": 50,
+            "unit_type": "g",
+        },
+    )
+    assert log_shared_food.status_code == 201
+    assert log_shared_food.json()["calories_kcal"] == pytest.approx(60.0)
+
+    # Bob creates his own recipe using Alice's shared food AND Alice's shared recipe.
+    bob_recipe_resp = client.post(
+        "/api/recipes",
+        json={
+            "name": "Bob Loaded Bowl",
+            "servings_yield": 1,
+            "ingredients": [
+                {"ingredient_food_id": alice_sauce.id, "quantity": 50, "unit_type": "g"},
+                {"ingredient_food_id": ra["food_id"], "quantity": 1, "unit_type": "serving"},
+            ],
+        },
+    )
+    assert bob_recipe_resp.status_code == 201, bob_recipe_resp.text
+    bob_recipe = bob_recipe_resp.json()
+    assert bob_recipe["is_owner"] is True
+    assert bob_recipe["owner_name"] is None
+    assert bob_recipe["per_serving"]["calories_kcal"] == pytest.approx(180.0)
+
+    # Bob receives 403 trying to edit or delete Alice's shared recipe.
+    assert (
+        client.put(
+            f"/api/recipes/{ra['id']}",
+            json={"name": "Hacked", "servings_yield": 2, "ingredients": []},
+        ).status_code
+        == 403
+    )
+    assert client.delete(f"/api/recipes/{ra['id']}").status_code == 403
+
+    # Alice's diary logs and weight logs remain strictly private from Bob.
+    bob_diary = client.get(f"/api/logs?date={today}").json()
+    bob_log_ids = {e["id"] for slot in bob_diary["meals"].values() for e in slot}
+    assert alice_log_id not in bob_log_ids
+    assert client.patch(f"/api/logs/{alice_log_id}", json={"meal_slot": "breakfast"}).status_code == 404
+    assert client.delete(f"/api/logs/{alice_log_id}").status_code == 404
+
+    assert client.get("/api/weight?days=90").json()["entries"] == []
+    assert client.delete(f"/api/weight/{alice_weight_id}").status_code == 404
+
+
+def test_net_carbs_calculation_and_goal_exclusions(
+    auth_client, db_session: Session
+) -> None:
+    client = auth_client()
+
+    n_sa = Nutrient(
+        key="sugar_alcohols",
+        name="Sugar Alcohols",
+        unit="g",
+        category="other",
+        usda_nutrient_id=1086,
+        off_key="polyols",
+        fda_daily_value=None,
+    )
+    n_allulose = Nutrient(
+        key="allulose",
+        name="Allulose",
+        unit="g",
+        category="other",
+        usda_nutrient_id=None,
+        off_key="allulose",
+        fda_daily_value=None,
+    )
+    n_fructose = Nutrient(
+        key="fructose",
+        name="Fructose",
+        unit="g",
+        category="other",
+        usda_nutrient_id=1012,
+        off_key="fructose",
+        fda_daily_value=None,
+    )
+    db_session.add_all([n_sa, n_allulose, n_fructose])
+    db_session.commit()
+
+    keto_bar = _create_global_food(
+        db_session,
+        name="Keto Bar",
+        basis_unit="serving",
+        basis_amount=1.0,
+        calories_kcal=180.0,
+        protein_g=12.0,
+        carbs_g=25.0,
+        fat_g=9.0,
+        fiber_g=8.0,
+        nutrients={n_sa: 6.0, n_allulose: 4.0, n_fructose: 2.0},
+    )
+
+    today = date.today().isoformat()
+    log_resp = client.post(
+        "/api/logs",
+        json={
+            "log_date": today,
+            "meal_slot": "snack",
+            "food_id": keto_bar.id,
+            "quantity": 1,
+            "unit_type": "serving",
+        },
+    )
+    assert log_resp.status_code == 201, log_resp.text
+    # Defaults: exclude fiber, sugar alcohols, allulose (not fructose) -> 25 - 8 - 6 - 4 = 7
+    assert log_resp.json()["net_carbs_g"] == pytest.approx(7.0)
+
+    diary_default = client.get(f"/api/logs?date={today}").json()
+    assert diary_default["goals"]["carb_mode"] == "total"
+    assert diary_default["goals"]["exclude_fiber"] is True
+    assert diary_default["goals"]["exclude_sugar_alcohols"] is True
+    assert diary_default["goals"]["exclude_allulose"] is True
+    assert diary_default["goals"]["exclude_fructose"] is False
+    assert diary_default["totals"]["carbs_g"] == pytest.approx(25.0)
+    assert diary_default["totals"]["fiber_g"] == pytest.approx(8.0)
+    assert diary_default["totals"]["sugar_alcohols_g"] == pytest.approx(6.0)
+    assert diary_default["totals"]["allulose_g"] == pytest.approx(4.0)
+    assert diary_default["totals"]["fructose_g"] == pytest.approx(2.0)
+    assert diary_default["totals"]["net_carbs_g"] == pytest.approx(7.0)
+    assert diary_default["meals"]["snack"][0]["net_carbs_g"] == pytest.approx(7.0)
+
+    summary_default = client.get("/api/logs/summary?days=7").json()
+    assert summary_default[0]["net_carbs_g"] == pytest.approx(7.0)
+
+    # Enable net mode + exclude fructose -> 25 - 8 - 6 - 4 - 2 = 5
+    upd = client.put(
+        "/api/goals",
+        json={
+            "calories_kcal": 2000,
+            "protein_g": 150,
+            "carbs_g": 50,
+            "fat_g": 65,
+            "fiber_g": 28,
+            "sodium_mg": 2300,
+            "sugar_g": 50,
+            "carb_mode": "net",
+            "exclude_fiber": True,
+            "exclude_sugar_alcohols": True,
+            "exclude_allulose": True,
+            "exclude_fructose": True,
+        },
+    )
+    assert upd.status_code == 200
+    diary_fructose = client.get(f"/api/logs?date={today}").json()
+    assert diary_fructose["goals"]["carb_mode"] == "net"
+    assert diary_fructose["goals"]["exclude_fructose"] is True
+    assert diary_fructose["totals"]["net_carbs_g"] == pytest.approx(5.0)
+    assert diary_fructose["meals"]["snack"][0]["net_carbs_g"] == pytest.approx(5.0)
+
+    # Fiber only -> 25 - 8 = 17
+    upd_fiber = client.put(
+        "/api/goals",
+        json={
+            "calories_kcal": 2000,
+            "protein_g": 150,
+            "carbs_g": 50,
+            "fat_g": 65,
+            "fiber_g": 28,
+            "sodium_mg": 2300,
+            "sugar_g": 50,
+            "carb_mode": "net",
+            "exclude_fiber": True,
+            "exclude_sugar_alcohols": False,
+            "exclude_allulose": False,
+            "exclude_fructose": False,
+        },
+    )
+    assert upd_fiber.status_code == 200
+    diary_fiber = client.get(f"/api/logs?date={today}").json()
+    assert diary_fiber["totals"]["net_carbs_g"] == pytest.approx(17.0)
+    assert client.get("/api/logs/summary?days=7").json()[0]["net_carbs_g"] == pytest.approx(17.0)
+
+    # Clamp at 0 when exclusions exceed total carbs.
+    over_excluded = _create_global_food(
+        db_session,
+        name="Weird Fiber Label",
+        basis_unit="serving",
+        basis_amount=1.0,
+        calories_kcal=40.0,
+        carbs_g=5.0,
+        fiber_g=8.0,
+        nutrients={n_sa: 4.0},
+    )
+    client.put(
+        "/api/goals",
+        json={
+            "calories_kcal": 2000,
+            "protein_g": 150,
+            "carbs_g": 50,
+            "fat_g": 65,
+            "fiber_g": 28,
+            "sodium_mg": 2300,
+            "sugar_g": 50,
+            "carb_mode": "net",
+            "exclude_fiber": True,
+            "exclude_sugar_alcohols": True,
+            "exclude_allulose": True,
+            "exclude_fructose": True,
+        },
+    )
+    clamp_resp = client.post(
+        "/api/logs",
+        json={
+            "log_date": today,
+            "meal_slot": "breakfast",
+            "food_id": over_excluded.id,
+            "quantity": 1,
+            "unit_type": "serving",
+        },
+    )
+    assert clamp_resp.status_code == 201
+    assert clamp_resp.json()["net_carbs_g"] == pytest.approx(0.0)

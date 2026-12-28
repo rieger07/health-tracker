@@ -12,18 +12,22 @@ import {
   ShieldCheck,
   Sparkles,
   User as UserIcon,
+  Users,
 } from 'lucide-react';
 import {
   ApiError,
   changePassword,
   fetchGoals,
+  fetchSharing,
   fetchUsdaImportStatus,
   startUsdaImport,
   updateGoals,
   updateProfile,
+  updateSharing,
 } from '../api/client';
-import type { UserGoals } from '../api/types';
+import type { CarbMode, UserGoals } from '../api/types';
 import { useAuth } from '../context/AuthContext';
+import { netCarbsFormulaText } from '../utils/units';
 
 function getErrorMessage(err: unknown, fallback: string): string {
   if (err instanceof ApiError) return err.detail;
@@ -44,6 +48,11 @@ interface GoalDraft {
   fiber_g: string;
   sodium_mg: string;
   sugar_g: string;
+  carb_mode: CarbMode;
+  exclude_fiber: boolean;
+  exclude_sugar_alcohols: boolean;
+  exclude_allulose: boolean;
+  exclude_fructose: boolean;
 }
 
 function goalsToDraft(goals: UserGoals): GoalDraft {
@@ -55,6 +64,11 @@ function goalsToDraft(goals: UserGoals): GoalDraft {
     fiber_g: String(goals.fiber_g),
     sodium_mg: String(goals.sodium_mg),
     sugar_g: String(goals.sugar_g),
+    carb_mode: goals.carb_mode ?? 'total',
+    exclude_fiber: goals.exclude_fiber ?? true,
+    exclude_sugar_alcohols: goals.exclude_sugar_alcohols ?? true,
+    exclude_allulose: goals.exclude_allulose ?? true,
+    exclude_fructose: goals.exclude_fructose ?? false,
   };
 }
 
@@ -76,6 +90,11 @@ export function SettingsPage() {
     fiber_g: '28',
     sodium_mg: '2300',
     sugar_g: '50',
+    carb_mode: 'total',
+    exclude_fiber: true,
+    exclude_sugar_alcohols: true,
+    exclude_allulose: true,
+    exclude_fructose: false,
   });
   const [goalsMsg, setGoalsMsg] = useState<string | null>(null);
   const [goalsErr, setGoalsErr] = useState<string | null>(null);
@@ -90,7 +109,11 @@ export function SettingsPage() {
     mutationFn: updateGoals,
     onSuccess: (updated) => {
       queryClient.setQueryData(['goals'], updated);
-      void queryClient.invalidateQueries({ queryKey: ['diary'] });
+      void Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['goals'] }),
+        queryClient.invalidateQueries({ queryKey: ['diary'] }),
+        queryClient.invalidateQueries({ queryKey: ['logs-summary'] }),
+      ]);
       setGoalsErr(null);
       setGoalsMsg('Daily goals updated.');
     },
@@ -105,7 +128,7 @@ export function SettingsPage() {
     setGoalsMsg(null);
     setGoalsErr(null);
 
-    const parsed = {
+    const numeric = {
       calories_kcal: Number(goalDraft.calories_kcal),
       protein_g: Number(goalDraft.protein_g),
       carbs_g: Number(goalDraft.carbs_g),
@@ -115,12 +138,19 @@ export function SettingsPage() {
       sugar_g: Number(goalDraft.sugar_g),
     };
 
-    if (Object.values(parsed).some((v) => !Number.isFinite(v) || v < 0)) {
+    if (Object.values(numeric).some((v) => !Number.isFinite(v) || v < 0)) {
       setGoalsErr('All goal values must be non-negative numbers.');
       return;
     }
 
-    goalsMutation.mutate(parsed);
+    goalsMutation.mutate({
+      ...numeric,
+      carb_mode: goalDraft.carb_mode,
+      exclude_fiber: goalDraft.exclude_fiber,
+      exclude_sugar_alcohols: goalDraft.exclude_sugar_alcohols,
+      exclude_allulose: goalDraft.exclude_allulose,
+      exclude_fructose: goalDraft.exclude_fructose,
+    });
   };
 
   // Profile state
@@ -200,6 +230,38 @@ export function SettingsPage() {
       setPasswordSaving(false);
     }
   };
+
+  // Sharing state
+  const sharingQuery = useQuery({
+    queryKey: ['sharing'],
+    queryFn: fetchSharing,
+  });
+
+  const [togglingUserId, setTogglingUserId] = useState<number | null>(null);
+  const [sharingErr, setSharingErr] = useState<string | null>(null);
+
+  const toggleShareMutation = useMutation({
+    mutationFn: ({ targetUserId, enabled }: { targetUserId: number; enabled: boolean }) =>
+      updateSharing(targetUserId, enabled),
+    onMutate: ({ targetUserId }) => {
+      setTogglingUserId(targetUserId);
+      setSharingErr(null);
+    },
+    onSuccess: () => {
+      void Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['sharing'] }),
+        queryClient.invalidateQueries({ queryKey: ['recipes'] }),
+        queryClient.invalidateQueries({ queryKey: ['foods'] }),
+        queryClient.invalidateQueries({ queryKey: ['food-search'] }),
+      ]);
+    },
+    onError: (err) => {
+      setSharingErr(getErrorMessage(err, 'Failed to update sharing setting.'));
+    },
+    onSettled: () => {
+      setTogglingUserId(null);
+    },
+  });
 
   // Admin USDA import
   const isAdmin = user?.is_admin === true;
@@ -345,7 +407,7 @@ export function SettingsPage() {
           </div>
           <div>
             <label htmlFor="goal-carbs" className={LABEL_CLASS}>
-              Carbs (g)
+              {goalDraft.carb_mode === 'net' ? 'Net Carbs (g)' : 'Carbs (g)'}
             </label>
             <input
               id="goal-carbs"
@@ -417,6 +479,117 @@ export function SettingsPage() {
               onChange={(e) => setGoalDraft((p) => ({ ...p, sodium_mg: e.target.value }))}
               className={`${INPUT_CLASS} tabular-nums`}
             />
+          </div>
+        </div>
+
+        {/* Carbohydrate Settings */}
+        <div className="space-y-3 border-t border-zinc-200 pt-4 dark:border-zinc-800">
+          <div>
+            <h3 className="text-xs font-semibold uppercase tracking-wide text-zinc-700 dark:text-zinc-300">
+              Carbohydrate Settings
+            </h3>
+            <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
+              Choose whether Diary, Food Picker, and Scanner display total carbs or net carbs.
+            </p>
+          </div>
+
+          <div
+            className="flex flex-wrap items-center gap-5"
+            role="radiogroup"
+            aria-label="Carbohydrate display mode"
+          >
+            <label className="flex cursor-pointer items-center gap-2 text-sm text-zinc-800 dark:text-zinc-200">
+              <input
+                type="radio"
+                name="carb_mode"
+                value="net"
+                checked={goalDraft.carb_mode === 'net'}
+                onChange={() => setGoalDraft((p) => ({ ...p, carb_mode: 'net' }))}
+                className="h-4 w-4 border-zinc-300 text-emerald-600 accent-emerald-600 focus:ring-emerald-600/30"
+              />
+              <span className="font-medium">Net Carbs</span>
+            </label>
+            <label className="flex cursor-pointer items-center gap-2 text-sm text-zinc-800 dark:text-zinc-200">
+              <input
+                type="radio"
+                name="carb_mode"
+                value="total"
+                checked={goalDraft.carb_mode === 'total'}
+                onChange={() => setGoalDraft((p) => ({ ...p, carb_mode: 'total' }))}
+                className="h-4 w-4 border-zinc-300 text-emerald-600 accent-emerald-600 focus:ring-emerald-600/30"
+              />
+              <span className="font-medium">Total Carbs</span>
+            </label>
+          </div>
+
+          <div
+            className={[
+              'rounded-md border border-zinc-200 bg-zinc-50 p-3.5 transition-opacity dark:border-zinc-800 dark:bg-zinc-950',
+              goalDraft.carb_mode === 'net' ? 'opacity-100' : 'opacity-50',
+            ].join(' ')}
+          >
+            <p className="mb-2.5 text-xs font-medium uppercase tracking-wide text-zinc-600 dark:text-zinc-400">
+              Exclude:
+            </p>
+            <div className="grid grid-cols-2 gap-x-6 gap-y-2.5 sm:max-w-sm">
+              <label className="flex cursor-pointer items-center gap-2 text-sm text-zinc-800 dark:text-zinc-200">
+                <input
+                  type="checkbox"
+                  disabled={goalDraft.carb_mode !== 'net'}
+                  checked={goalDraft.exclude_fiber}
+                  onChange={(e) =>
+                    setGoalDraft((p) => ({ ...p, exclude_fiber: e.target.checked }))
+                  }
+                  className="h-4 w-4 rounded-sm border-zinc-300 text-emerald-600 accent-emerald-600 disabled:cursor-not-allowed"
+                />
+                <span>Fiber</span>
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 text-sm text-zinc-800 dark:text-zinc-200">
+                <input
+                  type="checkbox"
+                  disabled={goalDraft.carb_mode !== 'net'}
+                  checked={goalDraft.exclude_allulose}
+                  onChange={(e) =>
+                    setGoalDraft((p) => ({ ...p, exclude_allulose: e.target.checked }))
+                  }
+                  className="h-4 w-4 rounded-sm border-zinc-300 text-emerald-600 accent-emerald-600 disabled:cursor-not-allowed"
+                />
+                <span>Allulose</span>
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 text-sm text-zinc-800 dark:text-zinc-200">
+                <input
+                  type="checkbox"
+                  disabled={goalDraft.carb_mode !== 'net'}
+                  checked={goalDraft.exclude_sugar_alcohols}
+                  onChange={(e) =>
+                    setGoalDraft((p) => ({ ...p, exclude_sugar_alcohols: e.target.checked }))
+                  }
+                  className="h-4 w-4 rounded-sm border-zinc-300 text-emerald-600 accent-emerald-600 disabled:cursor-not-allowed"
+                />
+                <span>Sugar Alcohols</span>
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 text-sm text-zinc-800 dark:text-zinc-200">
+                <input
+                  type="checkbox"
+                  disabled={goalDraft.carb_mode !== 'net'}
+                  checked={goalDraft.exclude_fructose}
+                  onChange={(e) =>
+                    setGoalDraft((p) => ({ ...p, exclude_fructose: e.target.checked }))
+                  }
+                  className="h-4 w-4 rounded-sm border-zinc-300 text-emerald-600 accent-emerald-600 disabled:cursor-not-allowed"
+                />
+                <span>Fructose</span>
+              </label>
+            </div>
+            <p className="mt-3 text-xs tabular-nums text-zinc-600 dark:text-zinc-400">
+              {netCarbsFormulaText({
+                carb_mode: goalDraft.carb_mode,
+                exclude_fiber: goalDraft.exclude_fiber,
+                exclude_sugar_alcohols: goalDraft.exclude_sugar_alcohols,
+                exclude_allulose: goalDraft.exclude_allulose,
+                exclude_fructose: goalDraft.exclude_fructose,
+              })}
+            </p>
           </div>
         </div>
 
@@ -518,6 +691,112 @@ export function SettingsPage() {
           </button>
         </div>
       </form>
+
+      {/* Sharing with Other Users */}
+      <div className="space-y-4 rounded-lg border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
+        <div className="border-b border-zinc-200 pb-3 dark:border-zinc-800">
+          <div className="flex items-center gap-2">
+            <Users className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+            <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">
+              Sharing with Other Users
+            </h2>
+          </div>
+          <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+            Let other Ration users view, log, and reuse your recipes and updated foods. Your diary
+            and weight logs remain private.
+          </p>
+        </div>
+
+        {sharingErr && (
+          <div
+            role="alert"
+            className="flex items-start gap-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300"
+          >
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+            <span>{sharingErr}</span>
+          </div>
+        )}
+
+        {sharingQuery.isPending ? (
+          <div className="flex items-center gap-2 text-sm text-zinc-500 dark:text-zinc-400">
+            <Loader2 className="h-4 w-4 animate-spin text-emerald-600" />
+            <span>Loading users…</span>
+          </div>
+        ) : sharingQuery.isError ? (
+          <div
+            role="alert"
+            className="flex items-start gap-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300"
+          >
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+            <span>{getErrorMessage(sharingQuery.error, 'Failed to load sharing settings.')}</span>
+          </div>
+        ) : (sharingQuery.data?.users.length ?? 0) === 0 ? (
+          <p className="text-sm text-zinc-500 dark:text-zinc-400">
+            No other accounts exist on this server yet. Once another user registers, they will
+            appear here.
+          </p>
+        ) : (
+          <ul className="divide-y divide-zinc-200 rounded-md border border-zinc-200 dark:divide-zinc-800 dark:border-zinc-800">
+            {sharingQuery.data?.users.map((other) => {
+              const isBusy = togglingUserId === other.id;
+              return (
+                <li
+                  key={other.id}
+                  className="flex flex-col justify-between gap-3 px-4 py-3 sm:flex-row sm:items-center"
+                >
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p className="truncate text-sm font-medium text-zinc-900 dark:text-zinc-100">
+                        {other.display_name}
+                      </p>
+                      {other.shared_with_me && (
+                        <span className="rounded-sm border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:border-emerald-800/70 dark:bg-emerald-950/60 dark:text-emerald-300">
+                          Shares with you
+                        </span>
+                      )}
+                    </div>
+                    <p className="truncate text-xs text-zinc-500 dark:text-zinc-400">
+                      {other.email}
+                    </p>
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-2.5">
+                    <span className="text-xs text-zinc-600 dark:text-zinc-400">
+                      Share my recipes &amp; updated foods
+                    </span>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={other.sharing_with_them}
+                      aria-label={`Share my recipes and updated foods with ${other.display_name}`}
+                      disabled={isBusy}
+                      onClick={() =>
+                        toggleShareMutation.mutate({
+                          targetUserId: other.id,
+                          enabled: !other.sharing_with_them,
+                        })
+                      }
+                      className={[
+                        'relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus:outline-none focus:ring-2 focus:ring-emerald-600/40 disabled:cursor-not-allowed disabled:opacity-60',
+                        other.sharing_with_them
+                          ? 'bg-emerald-600'
+                          : 'bg-zinc-300 dark:bg-zinc-700',
+                      ].join(' ')}
+                    >
+                      <span
+                        className={[
+                          'pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-xs transition-transform',
+                          other.sharing_with_them ? 'translate-x-5' : 'translate-x-0',
+                        ].join(' ')}
+                      />
+                    </button>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </div>
 
       {/* Change Password */}
       <form

@@ -4,12 +4,17 @@ import json
 from datetime import date, timedelta
 
 from fastapi import HTTPException, status
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models.food import Food, FoodPortion, Nutrient
 from app.models.log import FoodLog, WeightLog
-from app.models.user import User, UserGoal
+from app.models.user import User, UserCarbSettings, UserGoal
+from app.routers.goals import (
+    build_user_goal_out,
+    compute_net_carbs,
+    get_or_create_carb_settings,
+)
 from app.schemas.diary import (
     CopyDayRequest,
     CopyDayResponse,
@@ -26,7 +31,6 @@ from app.schemas.diary import (
     WeightLogCreateIn,
     WeightMovingAvgPoint,
 )
-from app.schemas.goals import UserGoalOut
 from app.services.recipes import (
     OPTIONAL_MACROS,
     REQUIRED_MACROS,
@@ -84,7 +88,22 @@ def _parse_micronutrients_json(raw: str | None) -> dict[str, float]:
     return result
 
 
-def serialize_log_entry(entry: FoodLog) -> FoodLogEntry:
+def serialize_log_entry(
+    entry: FoodLog,
+    carb_settings: UserCarbSettings | None = None,
+) -> FoodLogEntry:
+    micros = _parse_micronutrients_json(entry.micronutrients_json)
+    if carb_settings is not None:
+        net_carbs_g = compute_net_carbs(
+            entry.carbs_g,
+            entry.fiber_g,
+            micros.get("sugar_alcohols"),
+            micros.get("allulose"),
+            micros.get("fructose"),
+            carb_settings,
+        )
+    else:
+        net_carbs_g = float(entry.carbs_g or 0.0)
     return FoodLogEntry(
         id=entry.id,
         log_date=entry.log_date,
@@ -98,6 +117,7 @@ def serialize_log_entry(entry: FoodLog) -> FoodLogEntry:
         calories_kcal=entry.calories_kcal,
         protein_g=entry.protein_g,
         carbs_g=entry.carbs_g,
+        net_carbs_g=net_carbs_g,
         fat_g=entry.fat_g,
         fiber_g=entry.fiber_g,
         sugar_g=entry.sugar_g,
@@ -106,7 +126,7 @@ def serialize_log_entry(entry: FoodLog) -> FoodLogEntry:
         trans_fat_g=entry.trans_fat_g,
         cholesterol_mg=entry.cholesterol_mg,
         sodium_mg=entry.sodium_mg,
-        micronutrients=_parse_micronutrients_json(entry.micronutrients_json),
+        micronutrients=micros,
         created_at=entry.created_at,
     )
 
@@ -169,6 +189,7 @@ def get_daily_diary(db: Session, user: User, target_date: date) -> DailyDiaryOut
         )
     )
     goal = _get_goal_for_date(db, user.id, target_date)
+    carb_settings = get_or_create_carb_settings(db, user.id)
 
     meals_map: dict[str, list[FoodLogEntry]] = {slot: [] for slot in MEAL_SLOTS}
     totals_dict: dict[str, float] = {
@@ -180,7 +201,7 @@ def get_daily_diary(db: Session, user: User, target_date: date) -> DailyDiaryOut
     total_entries = len(logs)
 
     for entry in logs:
-        serialized = serialize_log_entry(entry)
+        serialized = serialize_log_entry(entry, carb_settings=carb_settings)
         meals_map.setdefault(entry.meal_slot, []).append(serialized)
 
         for field in REQUIRED_MACROS + OPTIONAL_MACROS:
@@ -191,6 +212,21 @@ def get_daily_diary(db: Session, user: User, target_date: date) -> DailyDiaryOut
         for key, amount in serialized.micronutrients.items():
             micro_sums[key] = micro_sums.get(key, 0.0) + amount
             micro_counts[key] = micro_counts.get(key, 0) + 1
+
+    sugar_alcohols_g = micro_sums.get("sugar_alcohols", 0.0)
+    allulose_g = micro_sums.get("allulose", 0.0)
+    fructose_g = micro_sums.get("fructose", 0.0)
+    totals_dict["sugar_alcohols_g"] = sugar_alcohols_g
+    totals_dict["allulose_g"] = allulose_g
+    totals_dict["fructose_g"] = fructose_g
+    totals_dict["net_carbs_g"] = compute_net_carbs(
+        totals_dict["carbs_g"],
+        totals_dict["fiber_g"],
+        sugar_alcohols_g,
+        allulose_g,
+        fructose_g,
+        carb_settings,
+    )
 
     nutrient_map = {n.key: n for n in db.scalars(select(Nutrient))}
 
@@ -228,7 +264,7 @@ def get_daily_diary(db: Session, user: User, target_date: date) -> DailyDiaryOut
 
     return DailyDiaryOut(
         date=target_date,
-        goals=UserGoalOut.model_validate(goal),
+        goals=build_user_goal_out(goal, carb_settings),
         totals=DailyTotalsOut(**totals_dict),
         meals=DailyMealsOut(**meals_map),
         micronutrients=micronutrients_out,
@@ -273,7 +309,8 @@ def create_food_log(db: Session, user: User, payload: FoodLogCreateIn) -> FoodLo
     db.add(log_entry)
     db.commit()
     db.refresh(log_entry)
-    return serialize_log_entry(log_entry)
+    carb_settings = get_or_create_carb_settings(db, user.id)
+    return serialize_log_entry(log_entry, carb_settings=carb_settings)
 
 
 def update_food_log(
@@ -338,7 +375,8 @@ def update_food_log(
 
     db.commit()
     db.refresh(log_entry)
-    return serialize_log_entry(log_entry)
+    carb_settings = get_or_create_carb_settings(db, user.id)
+    return serialize_log_entry(log_entry, carb_settings=carb_settings)
 
 
 def delete_food_log(db: Session, user: User, log_id: int) -> None:
@@ -397,35 +435,65 @@ def copy_day_logs(db: Session, user: User, payload: CopyDayRequest) -> CopyDayRe
 
 def get_logs_summary(db: Session, user: User, days: int) -> list[DailySummaryPoint]:
     start_date = date.today() - timedelta(days=days - 1)
-    rows = db.execute(
-        select(
-            FoodLog.log_date,
-            func.sum(FoodLog.calories_kcal),
-            func.sum(FoodLog.protein_g),
-            func.sum(FoodLog.carbs_g),
-            func.sum(FoodLog.fat_g),
-            func.coalesce(func.sum(FoodLog.fiber_g), 0.0),
-            func.count(FoodLog.id),
+    carb_settings = get_or_create_carb_settings(db, user.id)
+    entries = list(
+        db.scalars(
+            select(FoodLog)
+            .where(
+                FoodLog.user_id == user.id,
+                FoodLog.log_date >= start_date,
+            )
+            .order_by(FoodLog.log_date.asc(), FoodLog.id.asc())
         )
-        .where(
-            FoodLog.user_id == user.id,
-            FoodLog.log_date >= start_date,
+    )
+
+    by_date: dict[date, dict[str, float]] = {}
+    for entry in entries:
+        bucket = by_date.setdefault(
+            entry.log_date,
+            {
+                "calories_kcal": 0.0,
+                "protein_g": 0.0,
+                "carbs_g": 0.0,
+                "fat_g": 0.0,
+                "fiber_g": 0.0,
+                "sugar_alcohols_g": 0.0,
+                "allulose_g": 0.0,
+                "fructose_g": 0.0,
+                "entry_count": 0.0,
+            },
         )
-        .group_by(FoodLog.log_date)
-        .order_by(FoodLog.log_date.asc())
-    ).all()
+        bucket["calories_kcal"] += float(entry.calories_kcal or 0.0)
+        bucket["protein_g"] += float(entry.protein_g or 0.0)
+        bucket["carbs_g"] += float(entry.carbs_g or 0.0)
+        bucket["fat_g"] += float(entry.fat_g or 0.0)
+        if entry.fiber_g is not None:
+            bucket["fiber_g"] += float(entry.fiber_g)
+        micros = _parse_micronutrients_json(entry.micronutrients_json)
+        bucket["sugar_alcohols_g"] += micros.get("sugar_alcohols", 0.0)
+        bucket["allulose_g"] += micros.get("allulose", 0.0)
+        bucket["fructose_g"] += micros.get("fructose", 0.0)
+        bucket["entry_count"] += 1.0
 
     return [
         DailySummaryPoint(
-            date=row[0],
-            calories_kcal=float(row[1] or 0.0),
-            protein_g=float(row[2] or 0.0),
-            carbs_g=float(row[3] or 0.0),
-            fat_g=float(row[4] or 0.0),
-            fiber_g=float(row[5] or 0.0),
-            entry_count=int(row[6] or 0),
+            date=log_date,
+            calories_kcal=bucket["calories_kcal"],
+            protein_g=bucket["protein_g"],
+            carbs_g=bucket["carbs_g"],
+            net_carbs_g=compute_net_carbs(
+                bucket["carbs_g"],
+                bucket["fiber_g"],
+                bucket["sugar_alcohols_g"],
+                bucket["allulose_g"],
+                bucket["fructose_g"],
+                carb_settings,
+            ),
+            fat_g=bucket["fat_g"],
+            fiber_g=bucket["fiber_g"],
+            entry_count=int(bucket["entry_count"]),
         )
-        for row in rows
+        for log_date, bucket in sorted(by_date.items(), key=lambda item: item[0])
     ]
 
 

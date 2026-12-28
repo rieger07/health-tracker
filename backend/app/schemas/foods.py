@@ -49,6 +49,7 @@ class FoodSummary(BaseModel):
 
     id: int
     owner_user_id: int | None = None
+    owner_name: str | None = None
     source: FoodSource
     name: str
     brand: str | None = None
@@ -112,6 +113,7 @@ class FoodUpdateInput(BaseModel):
     brand: str | None = Field(default=None, max_length=255)
     category: str | None = Field(default=None, max_length=128)
     barcode: str | None = Field(default=None, max_length=64)
+    source: FoodSource | None = None
     basis_unit: BasisUnit | None = None
     basis_amount: float | None = Field(default=None, gt=0)
     serving_size_g: float | None = Field(default=None, gt=0)

@@ -2,12 +2,14 @@ import { describe, expect, it } from 'vitest';
 import type { FoodDetail } from '../../api/types';
 import { formatQuantity, isFractionSyntax, parseFraction } from '../fractions';
 import {
+  computeNetCarbs,
   computeScaledMacros,
   displayWeightValue,
   formatWeight,
   inferUnitOptionFromLabel,
   KG_TO_LB,
   LB_TO_G,
+  netCarbsFormulaText,
   OZ_TO_G,
   resolveBasisFactor,
   shiftIsoDate,
@@ -266,5 +268,121 @@ describe('weight and date helpers', () => {
   it('shifts ISO dates across month boundaries', () => {
     expect(shiftIsoDate('2026-03-01', -1)).toBe('2026-02-28');
     expect(shiftIsoDate('2026-12-31', 1)).toBe('2027-01-01');
+  });
+});
+
+describe('computeNetCarbs & netCarbsFormulaText', () => {
+  const parts = {
+    fiber_g: 8,
+    sugar_alcohols_g: 6,
+    allulose_g: 4,
+    fructose_g: 2,
+  };
+
+  it('uses default exclusions (fiber, sugar alcohols, allulose)', () => {
+    expect(computeNetCarbs(25, parts)).toBe(7);
+    expect(netCarbsFormulaText()).toBe(
+      'Net Carbs = Total Carbs - Fiber - Sugar Alcohols - Allulose',
+    );
+  });
+
+  it('respects each individual toggle', () => {
+    expect(
+      computeNetCarbs(25, parts, {
+        exclude_fiber: true,
+        exclude_sugar_alcohols: true,
+        exclude_allulose: true,
+        exclude_fructose: true,
+      }),
+    ).toBe(5);
+    expect(
+      netCarbsFormulaText({
+        exclude_fiber: true,
+        exclude_sugar_alcohols: true,
+        exclude_allulose: true,
+        exclude_fructose: true,
+      }),
+    ).toBe('Net Carbs = Total Carbs - Fiber - Sugar Alcohols - Allulose - Fructose');
+
+    expect(
+      computeNetCarbs(25, parts, {
+        exclude_fiber: true,
+        exclude_sugar_alcohols: false,
+        exclude_allulose: false,
+        exclude_fructose: false,
+      }),
+    ).toBe(17);
+
+    expect(
+      computeNetCarbs(25, parts, {
+        exclude_fiber: false,
+        exclude_sugar_alcohols: false,
+        exclude_allulose: false,
+        exclude_fructose: false,
+      }),
+    ).toBe(25);
+    expect(
+      netCarbsFormulaText({
+        exclude_fiber: false,
+        exclude_sugar_alcohols: false,
+        exclude_allulose: false,
+        exclude_fructose: false,
+      }),
+    ).toBe('Net Carbs = Total Carbs');
+  });
+
+  it('clamps to zero and ignores null or non-positive parts', () => {
+    expect(computeNetCarbs(10, parts)).toBe(0);
+    expect(
+      computeNetCarbs(15, {
+        fiber_g: -3,
+        sugar_alcohols_g: null,
+        allulose_g: undefined,
+        fructose_g: 0,
+      }),
+    ).toBe(15);
+  });
+
+  it('scales sugar_alcohols, allulose, and fructose from micronutrients', () => {
+    const bar = makeFood({
+      basis_unit: 'serving',
+      basis_amount: 1,
+      carbs_g: 25,
+      fiber_g: 8,
+      micronutrients: [
+        {
+          key: 'sugar_alcohols',
+          name: 'Sugar Alcohols',
+          unit: 'g',
+          category: 'other',
+          amount: 6,
+          fda_daily_value: null,
+          percent_dv: null,
+        },
+        {
+          key: 'allulose',
+          name: 'Allulose',
+          unit: 'g',
+          category: 'other',
+          amount: 4,
+          fda_daily_value: null,
+          percent_dv: null,
+        },
+        {
+          key: 'fructose',
+          name: 'Fructose',
+          unit: 'g',
+          category: 'other',
+          amount: 2,
+          fda_daily_value: null,
+          percent_dv: null,
+        },
+      ],
+    });
+    const scaled = computeScaledMacros(bar, 1.5);
+    expect(scaled.sugar_alcohols_g).toBe(9);
+    expect(scaled.allulose_g).toBe(6);
+    expect(scaled.fructose_g).toBe(3);
+    expect(computeNetCarbs(scaled.carbs_g, scaled)).toBe(10.5);
   });
 });

@@ -10,6 +10,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Copy,
   Loader2,
   Plus,
   Save,
@@ -106,6 +107,7 @@ export function RecipeEditorPage() {
   const [microsExpanded, setMicrosExpanded] = useState(false);
   const [logMealSlot, setLogMealSlot] = useState<MealSlot>('dinner');
   const [loggingServing, setLoggingServing] = useState(false);
+  const [duplicating, setDuplicating] = useState(false);
   const [logSuccess, setLogSuccess] = useState<string | null>(null);
 
   useEffect(() => {
@@ -377,6 +379,37 @@ export function RecipeEditorPage() {
     }
   };
 
+  const handleDuplicateRecipe = async () => {
+    if (!savedRecipe) return;
+    setDuplicating(true);
+    setSaveError(null);
+    setLogSuccess(null);
+
+    try {
+      const created = await createRecipe({
+        name: `${savedRecipe.name} (Copy)`,
+        instructions: savedRecipe.instructions,
+        servings_yield: savedRecipe.servings_yield,
+        total_cooked_weight_g: savedRecipe.total_cooked_weight_g,
+        ingredients: savedRecipe.ingredients.map((item) => ({
+          ingredient_food_id: item.ingredient_food_id,
+          quantity: item.quantity,
+          unit_type: item.unit_type,
+          portion_id: item.portion_id,
+        })),
+      });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['recipes'] }),
+        queryClient.invalidateQueries({ queryKey: ['foods'] }),
+      ]);
+      navigate(`/recipes/${created.id}`, { replace: true });
+    } catch (err) {
+      setSaveError(getErrorMessage(err, 'Failed to duplicate recipe.'));
+    } finally {
+      setDuplicating(false);
+    }
+  };
+
   if (loading) {
     return (
       <div className="flex items-center justify-center rounded-lg border border-zinc-200 bg-white p-12 text-sm text-zinc-500 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-400">
@@ -403,6 +436,278 @@ export function RecipeEditorPage() {
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
           <span>{loadError}</span>
         </div>
+      </div>
+    );
+  }
+
+  if (savedRecipe && savedRecipe.is_owner === false) {
+    return (
+      <div className="space-y-6">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="space-y-1">
+            <Link
+              to="/recipes"
+              className="inline-flex items-center gap-1 text-xs font-medium text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              <span>Back to Recipes</span>
+            </Link>
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="text-xl font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
+                {savedRecipe.name}
+              </h1>
+              <span className="rounded-sm border border-sky-200 bg-sky-50 px-2 py-0.5 text-xs font-medium text-sky-700 dark:border-sky-800/70 dark:bg-sky-950/60 dark:text-sky-300">
+                {savedRecipe.owner_name ? `Shared by ${savedRecipe.owner_name}` : 'Shared'}
+              </span>
+            </div>
+            <p className="text-xs text-zinc-500 dark:text-zinc-400">
+              <span className="tabular-nums">{formatQuantity(savedRecipe.servings_yield)}</span>{' '}
+              {savedRecipe.servings_yield === 1 ? 'serving' : 'servings'}
+              {savedRecipe.total_cooked_weight_g
+                ? ` · ${fmt(savedRecipe.total_cooked_weight_g, 1)}g cooked weight`
+                : ''}
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => void handleDuplicateRecipe()}
+            disabled={duplicating}
+            className="inline-flex items-center gap-2 rounded-md border border-zinc-300 bg-white px-3.5 py-2 text-sm font-medium text-zinc-700 transition-colors hover:bg-zinc-50 disabled:opacity-60 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+          >
+            {duplicating ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <Copy className="h-4 w-4" />
+            )}
+            <span>Duplicate to My Recipes</span>
+          </button>
+        </div>
+
+        {saveError && (
+          <div
+            role="alert"
+            className="flex items-start gap-2 rounded-md border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300"
+          >
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+            <span>{saveError}</span>
+          </div>
+        )}
+
+        {/* Log 1 Serving */}
+        <div className="rounded-lg border border-zinc-200 bg-white p-4 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
+          <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+            <div>
+              <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                Log Serving to Diary
+              </h2>
+              <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                Logs 1 serving ({fmt(savedRecipe.per_serving.calories_kcal)} kcal) to today&apos;s
+                diary.
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <select
+                value={logMealSlot}
+                onChange={(e) => setLogMealSlot(e.target.value as MealSlot)}
+                aria-label="Meal slot for logging recipe"
+                className="rounded-md border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+              >
+                {MEAL_SLOTS.map((slot) => (
+                  <option key={slot.value} value={slot.value}>
+                    {slot.label}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={() => void handleLogServing()}
+                disabled={loggingServing}
+                className="inline-flex items-center gap-2 rounded-md bg-emerald-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-emerald-700 disabled:opacity-60"
+              >
+                {loggingServing ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <UtensilsCrossed className="h-4 w-4" />
+                )}
+                <span>Log 1 Serving</span>
+              </button>
+            </div>
+          </div>
+
+          {logSuccess && (
+            <div
+              role="status"
+              className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/50 dark:text-emerald-300"
+            >
+              <span className="flex items-center gap-2">
+                <CheckCircle2 className="h-4 w-4 shrink-0" />
+                {logSuccess}
+              </span>
+              <Link to="/" className="font-medium underline underline-offset-2">
+                View Diary
+              </Link>
+            </div>
+          )}
+        </div>
+
+        {/* Macros Summary */}
+        <div className="grid gap-4 sm:grid-cols-2">
+          <div className="rounded-lg border border-zinc-200 bg-white p-4 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
+            <h3 className="mb-3 text-xs font-semibold uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
+              Recipe Total
+            </h3>
+            <div className="grid grid-cols-4 gap-2 text-center">
+              <div>
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400">Cal</p>
+                <p className="text-base font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
+                  {fmt(savedRecipe.total_macros.calories_kcal)}
+                </p>
+              </div>
+              <div>
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400">Protein</p>
+                <p className="text-base font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
+                  {fmt(savedRecipe.total_macros.protein_g, 1)}g
+                </p>
+              </div>
+              <div>
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400">Carbs</p>
+                <p className="text-base font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
+                  {fmt(savedRecipe.total_macros.carbs_g, 1)}g
+                </p>
+              </div>
+              <div>
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400">Fat</p>
+                <p className="text-base font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
+                  {fmt(savedRecipe.total_macros.fat_g, 1)}g
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-emerald-600/30 bg-emerald-50/60 p-4 shadow-xs dark:border-emerald-500/30 dark:bg-emerald-950/30">
+            <h3 className="mb-3 text-xs font-semibold uppercase tracking-wide text-emerald-800 dark:text-emerald-300">
+              Per Serving (÷ {formatQuantity(savedRecipe.servings_yield)})
+            </h3>
+            <div className="grid grid-cols-4 gap-2 text-center">
+              <div>
+                <p className="text-[11px] text-emerald-700/80 dark:text-emerald-300/80">Cal</p>
+                <p className="text-base font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
+                  {fmt(savedRecipe.per_serving.calories_kcal)}
+                </p>
+              </div>
+              <div>
+                <p className="text-[11px] text-emerald-700/80 dark:text-emerald-300/80">Protein</p>
+                <p className="text-base font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
+                  {fmt(savedRecipe.per_serving.protein_g, 1)}g
+                </p>
+              </div>
+              <div>
+                <p className="text-[11px] text-emerald-700/80 dark:text-emerald-300/80">Carbs</p>
+                <p className="text-base font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
+                  {fmt(savedRecipe.per_serving.carbs_g, 1)}g
+                </p>
+              </div>
+              <div>
+                <p className="text-[11px] text-emerald-700/80 dark:text-emerald-300/80">Fat</p>
+                <p className="text-base font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
+                  {fmt(savedRecipe.per_serving.fat_g, 1)}g
+                </p>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Ingredients */}
+        <div className="space-y-3 rounded-lg border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
+          <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">
+            Ingredients ({savedRecipe.ingredients.length})
+          </h2>
+          <div className="divide-y divide-zinc-200 rounded-md border border-zinc-200 dark:divide-zinc-800 dark:border-zinc-800">
+            {savedRecipe.ingredients.map((item) => (
+              <div
+                key={item.id}
+                className="flex flex-col justify-between gap-2 p-3 sm:flex-row sm:items-center"
+              >
+                <div className="min-w-0">
+                  <p className="truncate text-sm font-medium text-zinc-900 dark:text-zinc-100">
+                    {item.ingredient_name}
+                  </p>
+                  <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                    <span className="tabular-nums font-medium text-zinc-700 dark:text-zinc-300">
+                      {item.unit_label}
+                    </span>
+                    {item.resolved_grams !== null ? ` (${fmt(item.resolved_grams, 1)}g)` : ''}
+                    {item.ingredient_brand ? ` · ${item.ingredient_brand}` : ''}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2.5 text-xs tabular-nums text-zinc-600 dark:text-zinc-300">
+                  <span className="font-semibold text-zinc-900 dark:text-zinc-100">
+                    {fmt(item.calories_kcal)} cal
+                  </span>
+                  <span>P {fmt(item.protein_g, 1)}g</span>
+                  <span>C {fmt(item.carbs_g, 1)}g</span>
+                  <span>F {fmt(item.fat_g, 1)}g</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* Instructions */}
+        {savedRecipe.instructions && (
+          <div className="space-y-2 rounded-lg border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
+            <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">
+              Instructions
+            </h2>
+            <p className="whitespace-pre-wrap text-sm leading-relaxed text-zinc-700 dark:text-zinc-300">
+              {savedRecipe.instructions}
+            </p>
+          </div>
+        )}
+
+        {/* Per-serving Micronutrients */}
+        {savedRecipe.micronutrients_per_serving.length > 0 && (
+          <div className="rounded-lg border border-zinc-200 bg-white shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
+            <button
+              type="button"
+              onClick={() => setMicrosExpanded((prev) => !prev)}
+              className="flex w-full items-center justify-between px-4 py-3 text-left"
+            >
+              <span className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                Per-Serving Micronutrients ({savedRecipe.micronutrients_per_serving.length})
+              </span>
+              {microsExpanded ? (
+                <ChevronUp className="h-4 w-4 text-zinc-500" />
+              ) : (
+                <ChevronDown className="h-4 w-4 text-zinc-500" />
+              )}
+            </button>
+
+            {microsExpanded && (
+              <div className="grid gap-2 border-t border-zinc-200 p-4 sm:grid-cols-2 lg:grid-cols-3 dark:border-zinc-800">
+                {savedRecipe.micronutrients_per_serving.map((micro) => (
+                  <div
+                    key={micro.key}
+                    className="flex items-center justify-between rounded-md border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs dark:border-zinc-800 dark:bg-zinc-950"
+                  >
+                    <span className="font-medium text-zinc-700 dark:text-zinc-300">
+                      {micro.name}
+                    </span>
+                    <span className="tabular-nums text-zinc-900 dark:text-zinc-100">
+                      {fmt(micro.amount, 1)} {micro.unit}
+                      {micro.percent_dv !== null ? (
+                        <span className="ml-1.5 text-zinc-500 dark:text-zinc-400">
+                          ({fmt(micro.percent_dv)}% DV)
+                        </span>
+                      ) : null}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
       </div>
     );
   }

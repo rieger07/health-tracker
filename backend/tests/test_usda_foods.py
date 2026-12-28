@@ -48,6 +48,17 @@ def test_canonical_nutrients_seed_idempotent_and_dv_helpers(db_session: Session)
     assert "calcium" in by_key
     assert 1114 in by_usda
     assert by_usda[1114].key == "vitamin_d"
+    assert "sugar_alcohols" in by_key
+    assert by_key["sugar_alcohols"].usda_nutrient_id == 1086
+    assert by_key["sugar_alcohols"].off_key == "polyols"
+    assert by_usda[1086].key == "sugar_alcohols"
+    assert "allulose" in by_key
+    assert by_key["allulose"].usda_nutrient_id is None
+    assert by_key["allulose"].off_key == "allulose"
+    assert "fructose" in by_key
+    assert by_key["fructose"].usda_nutrient_id == 1012
+    assert by_key["fructose"].off_key == "fructose"
+    assert by_usda[1012].key == "fructose"
 
     vit_d_amt = dv_to_amount("vitamin_d", 25.0)
     assert vit_d_amt == (5.0, "ug")
@@ -756,3 +767,302 @@ def test_streaming_usda_parser_tiny_chunks_and_structures(
     for bad in ("", "{}", '{"OtherKey": []}', "123", '{"FoundationFoods": "oops"}'):
         with pytest.raises(ValueError):
             usda_import._iter_usda_records_from_stream(io.StringIO(bad), chunk_size=17)
+
+
+def test_food_search_aliases_relaxed_or_ranking_source_group_and_offset(
+    db_session: Session,
+    auth_client,
+) -> None:
+    from app.database import sync_food_fts
+
+    client: TestClient = auth_client(email="chef@example.com", display_name="Chef")
+
+    usda_foods = [
+        Food(
+            owner_user_id=None,
+            source="usda_sr_legacy",
+            name='Beef, rib, whole (ribs 6-12), separable lean and fat, trimmed to 1/4" fat, prime, cooked, roasted',
+            category="Beef Products",
+            fdc_id=9920001,
+            basis_unit="g",
+            basis_amount=100.0,
+            calories_kcal=360,
+            protein_g=21,
+            carbs_g=0,
+            fat_g=30,
+        ),
+        Food(
+            owner_user_id=None,
+            source="usda_sr_legacy",
+            name="Beef, rib, large end (ribs 6-9), roast, choice, cooked",
+            category="Beef Products",
+            fdc_id=9920002,
+            basis_unit="g",
+            basis_amount=100.0,
+            calories_kcal=320,
+            protein_g=22,
+            carbs_g=0,
+            fat_g=25,
+        ),
+        Food(
+            owner_user_id=None,
+            source="usda_foundation",
+            name="Beef, ribeye steak, boneless, cooked",
+            category="Beef Products",
+            fdc_id=9920003,
+            basis_unit="g",
+            basis_amount=100.0,
+            calories_kcal=291,
+            protein_g=24,
+            carbs_g=0,
+            fat_g=21,
+        ),
+        Food(
+            owner_user_id=None,
+            source="usda_sr_legacy",
+            name="Peppers, sweet, red, raw",
+            category="Vegetables",
+            fdc_id=9920004,
+            basis_unit="g",
+            basis_amount=100.0,
+            calories_kcal=31,
+            protein_g=1,
+            carbs_g=6,
+            fat_g=0.3,
+        ),
+        Food(
+            owner_user_id=None,
+            source="open_food_facts",
+            name="Prime Rib Jerky",
+            brand="TrailCo",
+            category="Snacks",
+            barcode="001122334455",
+            basis_unit="g",
+            basis_amount=100.0,
+            calories_kcal=300,
+            protein_g=40,
+            carbs_g=10,
+            fat_g=8,
+        ),
+    ]
+    for f in usda_foods:
+        db_session.add(f)
+    db_session.commit()
+    for f in usda_foods:
+        sync_food_fts(db_session, f)
+    db_session.commit()
+
+    # Culinary alias: "prime rib" and plural "prime ribs" both match USDA rib roast entries
+    for query in ("prime rib", "prime ribs"):
+        res = client.get("/api/foods/search", params={"q": query})
+        assert res.status_code == 200
+        names = [item["name"] for item in res.json()]
+        assert any("whole (ribs 6-12)" in n for n in names)
+        assert any("large end (ribs 6-9), roast" in n for n in names)
+
+    # Alias: "bell pepper" finds "Peppers, sweet, red, raw"
+    bp_res = client.get("/api/foods/search", params={"q": "bell pepper"})
+    assert bp_res.status_code == 200
+    assert any("Peppers, sweet" in item["name"] for item in bp_res.json())
+
+    # Alias: "rib eye" finds "ribeye"
+    re_res = client.get("/api/foods/search", params={"q": "rib eye"})
+    assert re_res.status_code == 200
+    assert any("ribeye" in item["name"].lower() for item in re_res.json())
+
+    # Exact custom food "Prime Rib" ranks above partial USDA matches (match_tier > source_rank)
+    custom_res = client.post(
+        "/api/foods",
+        json={
+            "name": "Prime Rib",
+            "source": "custom",
+            "calories_kcal": 350,
+            "protein_g": 23,
+            "carbs_g": 0,
+            "fat_g": 28,
+        },
+    )
+    assert custom_res.status_code == 201
+    custom_id = custom_res.json()["id"]
+
+    ranked = client.get("/api/foods/search", params={"q": "prime rib"}).json()
+    assert ranked[0]["id"] == custom_id
+    assert ranked[0]["name"] == "Prime Rib"
+
+    # Also add a gemini_label food (appears in both "mine" and "packaged")
+    label_res = client.post(
+        "/api/foods",
+        json={
+            "name": "Prime Rib Seasoning Mix",
+            "source": "gemini_label",
+            "calories_kcal": 200,
+            "protein_g": 5,
+            "carbs_g": 40,
+            "fat_g": 2,
+        },
+    )
+    assert label_res.status_code == 201
+
+    # Relaxed OR fallback: one token misses ("nonexistentword"), closest matches still return
+    fallback_res = client.get(
+        "/api/foods/search", params={"q": "beef rib nonexistentword"}
+    )
+    assert fallback_res.status_code == 200
+    fallback_items = fallback_res.json()
+    assert len(fallback_items) >= 3
+    assert "beef" in fallback_items[0]["name"].lower()
+    assert "rib" in fallback_items[0]["name"].lower()
+
+    # source_group filtering on FTS search
+    mine_items = client.get(
+        "/api/foods/search", params={"q": "prime rib", "source_group": "mine"}
+    ).json()
+    assert {i["source"] for i in mine_items} == {"custom", "gemini_label"}
+
+    usda_items = client.get(
+        "/api/foods/search", params={"q": "prime rib", "source_group": "usda"}
+    ).json()
+    assert len(usda_items) >= 2
+    assert all(i["source"] in ("usda_foundation", "usda_sr_legacy") for i in usda_items)
+
+    packaged_items = client.get(
+        "/api/foods/search", params={"q": "prime rib", "source_group": "packaged"}
+    ).json()
+    assert {i["source"] for i in packaged_items} == {"open_food_facts", "gemini_label"}
+
+    # source_group filtering on empty query
+    empty_mine = client.get("/api/foods/search", params={"source_group": "mine"}).json()
+    assert len(empty_mine) == 2
+    assert all(i["source"] in ("custom", "gemini_label") for i in empty_mine)
+
+    # offset pagination
+    page_1 = client.get(
+        "/api/foods/search", params={"q": "prime rib", "limit": 2, "offset": 0}
+    ).json()
+    page_2 = client.get(
+        "/api/foods/search", params={"q": "prime rib", "limit": 2, "offset": 2}
+    ).json()
+    assert len(page_1) == 2
+    assert len(page_2) >= 2
+    assert {i["id"] for i in page_1}.isdisjoint({i["id"] for i in page_2})
+
+
+def test_shared_foods_visibility_owner_name_permissions_and_label_portion_refresh(
+    db_session: Session,
+    auth_client,
+) -> None:
+    client: TestClient = auth_client(email="alice@example.com", display_name="Alice")
+    alice_food_res = client.post(
+        "/api/foods",
+        json={
+            "name": "Alice Granola Crunch",
+            "brand": "Homemade",
+            "source": "custom",
+            "basis_unit": "serving",
+            "basis_amount": 1,
+            "serving_size_g": 45,
+            "serving_description": "1/2 cup",
+            "package_weight_g": 450,
+            "servings_per_package": 10,
+            "calories_kcal": 190,
+            "protein_g": 6,
+            "carbs_g": 26,
+            "fat_g": 7,
+        },
+    )
+    assert alice_food_res.status_code == 201
+    alice_food_id = alice_food_res.json()["id"]
+    assert alice_food_res.json()["owner_name"] is None
+
+    # Update owned food with Gemini label fields and verify default serving/package portions refresh
+    bad_source_update = client.put(
+        f"/api/foods/{alice_food_id}",
+        json={"source": "usda_foundation"},
+    )
+    assert bad_source_update.status_code == 400
+
+    label_update = client.put(
+        f"/api/foods/{alice_food_id}",
+        json={
+            "source": "gemini_label",
+            "serving_size_g": 55,
+            "serving_description": "2/3 cup",
+            "package_weight_g": 550,
+            "servings_per_package": 10,
+            "calories_kcal": 220,
+        },
+    )
+    assert label_update.status_code == 200
+    updated_detail = label_update.json()
+    assert updated_detail["source"] == "gemini_label"
+    assert updated_detail["serving_size_g"] == 55
+    default_portion = next(p for p in updated_detail["portions"] if p["is_default"])
+    assert default_portion["label"] == "2/3 cup"
+    assert default_portion["gram_weight"] == 55
+    pkg_portion = next(
+        p for p in updated_detail["portions"] if "package" in p["label"].lower()
+    )
+    assert pkg_portion["gram_weight"] == 550
+    assert pkg_portion["serving_multiplier"] == 10
+
+    # Register Bob (no sharing yet)
+    bob_reg = client.post(
+        "/api/auth/register",
+        json={
+            "email": "bob@example.com",
+            "display_name": "Bob",
+            "password": "strongpassword123",
+        },
+    )
+    assert bob_reg.status_code == 201
+
+    assert client.get("/api/foods/search", params={"source_group": "shared"}).json() == []
+    assert client.get(f"/api/foods/{alice_food_id}").status_code == 404
+    assert (
+        client.get("/api/foods/search", params={"q": "Granola"}).json() == []
+    )
+
+    # Alice enables sharing with Bob
+    bob_id = bob_reg.json()["id"]
+    client.post(
+        "/api/auth/login",
+        json={"email": "alice@example.com", "password": "strongpassword123"},
+    )
+    share_res = client.put(f"/api/sharing/{bob_id}", json={"enabled": True})
+    assert share_res.status_code == 200
+
+    # Log back in as Bob: Alice's food is now visible with owner_name == "Alice"
+    client.post(
+        "/api/auth/login",
+        json={"email": "bob@example.com", "password": "strongpassword123"},
+    )
+    shared_list = client.get("/api/foods/search", params={"source_group": "shared"}).json()
+    assert len(shared_list) == 1
+    assert shared_list[0]["id"] == alice_food_id
+    assert shared_list[0]["owner_name"] == "Alice"
+
+    search_hit = client.get("/api/foods/search", params={"q": "Granola"}).json()
+    assert len(search_hit) == 1
+    assert search_hit[0]["owner_name"] == "Alice"
+
+    detail_hit = client.get(f"/api/foods/{alice_food_id}")
+    assert detail_hit.status_code == 200
+    assert detail_hit.json()["owner_name"] == "Alice"
+
+    # Bob still cannot edit or delete Alice's shared food
+    assert client.put(f"/api/foods/{alice_food_id}", json={"name": "Hijacked"}).status_code == 403
+    assert client.delete(f"/api/foods/{alice_food_id}").status_code == 403
+
+    # Alice disables sharing -> hidden from Bob again
+    client.post(
+        "/api/auth/login",
+        json={"email": "alice@example.com", "password": "strongpassword123"},
+    )
+    assert client.put(f"/api/sharing/{bob_id}", json={"enabled": False}).status_code == 200
+
+    client.post(
+        "/api/auth/login",
+        json={"email": "bob@example.com", "password": "strongpassword123"},
+    )
+    assert client.get("/api/foods/search", params={"source_group": "shared"}).json() == []
+    assert client.get(f"/api/foods/{alice_food_id}").status_code == 404

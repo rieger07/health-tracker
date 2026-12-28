@@ -79,6 +79,9 @@ class RecipeSummary(BaseModel):
 
     id: int
     food_id: int
+    owner_user_id: int
+    owner_name: str | None = None
+    is_owner: bool = True
     name: str
     servings_yield: float
     total_cooked_weight_g: float | None = None

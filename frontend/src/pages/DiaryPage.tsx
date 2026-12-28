@@ -765,9 +765,13 @@ export function DiaryPage() {
           <div className="space-y-4">
             {MEAL_SECTIONS.map(({ slot, label, icon: Icon }) => {
               const entries = diary.meals[slot] ?? [];
+              const isNetCarbs = diary.goals.carb_mode === 'net';
               const mealCalories = entries.reduce((sum, e) => sum + e.calories_kcal, 0);
               const mealProtein = entries.reduce((sum, e) => sum + e.protein_g, 0);
-              const mealCarbs = entries.reduce((sum, e) => sum + e.carbs_g, 0);
+              const mealCarbs = entries.reduce(
+                (sum, e) => sum + (isNetCarbs ? e.net_carbs_g : e.carbs_g),
+                0,
+              );
               const mealFat = entries.reduce((sum, e) => sum + e.fat_g, 0);
 
               return (
@@ -789,8 +793,8 @@ export function DiaryPage() {
                           {entries.length > 0 ? (
                             <>
                               {Math.round(mealCalories).toLocaleString()} kcal · P{' '}
-                              {formatMacro(mealProtein)}g · C {formatMacro(mealCarbs)}g · F{' '}
-                              {formatMacro(mealFat)}g
+                              {formatMacro(mealProtein)}g · {isNetCarbs ? 'NC' : 'C'}{' '}
+                              {formatMacro(mealCarbs)}g · F {formatMacro(mealFat)}g
                             </>
                           ) : (
                             '0 kcal'
@@ -834,8 +838,11 @@ export function DiaryPage() {
                                     <span> ({Math.round(entry.resolved_grams)} g)</span>
                                   )}
                                 <span className="mx-1.5 text-zinc-300 dark:text-zinc-700">·</span>
-                                P {formatMacro(entry.protein_g)} · C {formatMacro(entry.carbs_g)} ·
-                                F {formatMacro(entry.fat_g)}
+                                P {formatMacro(entry.protein_g)} ·{' '}
+                                {isNetCarbs
+                                  ? `NC ${formatMacro(entry.net_carbs_g)}`
+                                  : `C ${formatMacro(entry.carbs_g)}`}{' '}
+                                · F {formatMacro(entry.fat_g)}
                               </p>
                             </div>
 

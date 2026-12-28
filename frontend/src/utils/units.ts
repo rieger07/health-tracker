@@ -22,6 +22,24 @@ export interface ScaledMacros {
   fiber_g: number;
   sugar_g: number;
   sodium_mg: number;
+  sugar_alcohols_g: number;
+  allulose_g: number;
+  fructose_g: number;
+}
+
+export interface CarbSettingsLike {
+  carb_mode?: 'total' | 'net';
+  exclude_fiber?: boolean;
+  exclude_sugar_alcohols?: boolean;
+  exclude_allulose?: boolean;
+  exclude_fructose?: boolean;
+}
+
+export interface CarbParts {
+  fiber_g?: number | null;
+  sugar_alcohols_g?: number | null;
+  allulose_g?: number | null;
+  fructose_g?: number | null;
 }
 
 export interface SourceBadgeMeta {
@@ -334,10 +352,14 @@ export function inferUnitOptionFromLabel(
 }
 
 /**
- * Compute scaled macro values for a given food and basis factor.
+ * Compute scaled macro values (plus net-carb micronutrient components) for a food and basis factor.
  */
 export function computeScaledMacros(food: FoodDetail, basisFactor: number): ScaledMacros {
   const factor = Number.isFinite(basisFactor) && basisFactor > 0 ? basisFactor : 0;
+  const microAmount = (key: string): number => {
+    const found = food.micronutrients?.find((m) => m.key === key);
+    return found && Number.isFinite(found.amount) ? found.amount * factor : 0;
+  };
   return {
     calories_kcal: (food.calories_kcal ?? 0) * factor,
     protein_g: (food.protein_g ?? 0) * factor,
@@ -346,7 +368,53 @@ export function computeScaledMacros(food: FoodDetail, basisFactor: number): Scal
     fiber_g: (food.fiber_g ?? 0) * factor,
     sugar_g: (food.sugar_g ?? 0) * factor,
     sodium_mg: (food.sodium_mg ?? 0) * factor,
+    sugar_alcohols_g: microAmount('sugar_alcohols'),
+    allulose_g: microAmount('allulose'),
+    fructose_g: microAmount('fructose'),
   };
+}
+
+/**
+ * Compute Net Carbs by subtracting enabled positive carbohydrate exclusions, clamped to >= 0.
+ */
+export function computeNetCarbs(
+  carbsG: number,
+  parts: CarbParts,
+  settings?: CarbSettingsLike | null,
+): number {
+  const base = Number.isFinite(carbsG) ? carbsG : 0;
+  const excludeFiber = settings?.exclude_fiber ?? true;
+  const excludeSugarAlcohols = settings?.exclude_sugar_alcohols ?? true;
+  const excludeAllulose = settings?.exclude_allulose ?? true;
+  const excludeFructose = settings?.exclude_fructose ?? false;
+
+  let result = base;
+  if (excludeFiber && hasPositive(parts.fiber_g)) {
+    result -= parts.fiber_g;
+  }
+  if (excludeSugarAlcohols && hasPositive(parts.sugar_alcohols_g)) {
+    result -= parts.sugar_alcohols_g;
+  }
+  if (excludeAllulose && hasPositive(parts.allulose_g)) {
+    result -= parts.allulose_g;
+  }
+  if (excludeFructose && hasPositive(parts.fructose_g)) {
+    result -= parts.fructose_g;
+  }
+
+  return Math.max(0, Number(result.toFixed(4)));
+}
+
+/**
+ * Return a human-readable formula string describing active Net Carbs exclusions.
+ */
+export function netCarbsFormulaText(settings?: CarbSettingsLike | null): string {
+  const parts = ['Total Carbs'];
+  if (settings?.exclude_fiber ?? true) parts.push('Fiber');
+  if (settings?.exclude_sugar_alcohols ?? true) parts.push('Sugar Alcohols');
+  if (settings?.exclude_allulose ?? true) parts.push('Allulose');
+  if (settings?.exclude_fructose ?? false) parts.push('Fructose');
+  return `Net Carbs = ${parts.join(' - ')}`;
 }
 
 /**
