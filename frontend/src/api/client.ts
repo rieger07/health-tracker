@@ -1,8 +1,11 @@
 import type {
+  AiMealSuggestionsOut,
+  AiMealSuggestionsRequest,
   AppConfig,
   BarcodeLookupResult,
   ChangePasswordInput,
   DailyDiaryOut,
+  DailySuggestionsOut,
   DailySummaryPoint,
   FoodCreateInput,
   FoodDetail,
@@ -21,6 +24,7 @@ import type {
   RegisterInput,
   SharingListOut,
   ShareToggleOut,
+  SuggestionFocus,
   UpdateProfileInput,
   UsdaImportStatus,
   User,
@@ -310,6 +314,21 @@ export function copyDiaryDay(input: CopyDayInput): Promise<{ copied_count: numbe
 
 export function fetchLogsSummary(days = 30): Promise<DailySummaryPoint[]> {
   return apiFetch<DailySummaryPoint[]>(`/api/logs/summary${buildQuery({ days })}`);
+}
+
+export function fetchDailySuggestions(
+  params: { date?: string; focus?: SuggestionFocus; limit?: number } = {},
+): Promise<DailySuggestionsOut> {
+  return apiFetch<DailySuggestionsOut>(`/api/logs/suggestions${buildQuery({ ...params })}`);
+}
+
+export function fetchAiMealSuggestions(
+  input: AiMealSuggestionsRequest,
+): Promise<AiMealSuggestionsOut> {
+  return apiFetch<AiMealSuggestionsOut>('/api/logs/suggestions/ai', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
 }
 
 // Weight

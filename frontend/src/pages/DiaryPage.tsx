@@ -13,6 +13,7 @@ import {
   Moon,
   Pencil,
   Plus,
+  Sparkles,
   Sun,
   Trash2,
   X,
@@ -33,6 +34,7 @@ import type {
   FoodLogUpdateInput,
   MealSlot,
 } from '../api/types';
+import { BalanceSuggestionsModal } from '../components/BalanceSuggestionsModal';
 import { FoodPickerModal } from '../components/FoodPickerModal';
 import type { FoodPickerSelection } from '../components/FoodPickerModal';
 import { FoodThumbnail } from '../components/FoodThumbnail';
@@ -476,6 +478,7 @@ export function DiaryPage() {
   const [pickerSlot, setPickerSlot] = useState<MealSlot | null>(null);
   const [editingEntry, setEditingEntry] = useState<FoodLogEntry | null>(null);
   const [copyModalOpen, setCopyModalOpen] = useState(false);
+  const [balanceOpen, setBalanceOpen] = useState(false);
   const [pendingDeleteId, setPendingDeleteId] = useState<number | null>(null);
   const [statusNotice, setStatusNotice] = useState<{ kind: 'success' | 'error'; text: string } | null>(
     null,
@@ -622,6 +625,16 @@ export function DiaryPage() {
   const diary = diaryQuery.data;
   const yesterday = shiftIsoDate(date, -1);
   const pickerLabel = MEAL_SECTIONS.find((m) => m.slot === pickerSlot)?.label ?? 'Diary';
+  const defaultMealSlot: MealSlot = useMemo(() => {
+    if (!diary) return 'snack';
+    const order: MealSlot[] = ['lunch', 'dinner', 'snack', 'breakfast'];
+    for (const slot of order) {
+      if ((diary.meals[slot] ?? []).length === 0) {
+        return slot;
+      }
+    }
+    return 'snack';
+  }, [diary]);
 
   return (
     <div className="space-y-5">
@@ -739,18 +752,28 @@ export function DiaryPage() {
         <>
           {/* Summary Card */}
           <section className="rounded-lg border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900 sm:p-5">
-            <div className="mb-4 flex items-center justify-between gap-2">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
                 Daily Summary
               </h2>
-              <button
-                type="button"
-                onClick={() => setCopyModalOpen(true)}
-                className="inline-flex items-center gap-1.5 rounded-md border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-xs font-medium text-zinc-700 transition-colors hover:bg-zinc-100 hover:text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-300 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
-              >
-                <Copy className="h-3.5 w-3.5" />
-                <span>Copy Yesterday</span>
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setBalanceOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-emerald-600/30 bg-emerald-50 px-2.5 py-1.5 text-xs font-medium text-emerald-800 transition-colors hover:bg-emerald-100 dark:border-emerald-500/30 dark:bg-emerald-950/60 dark:text-emerald-300 dark:hover:bg-emerald-950"
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  <span>Balance Day</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCopyModalOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-xs font-medium text-zinc-700 transition-colors hover:bg-zinc-100 hover:text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-300 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                  <span>Copy Yesterday</span>
+                </button>
+              </div>
             </div>
 
             <MacroRings totals={diary.totals} goals={diary.goals} />
@@ -934,6 +957,14 @@ export function DiaryPage() {
         targetDate={date}
         onClose={() => setCopyModalOpen(false)}
         onCopy={handleCopyYesterday}
+      />
+
+      {/* Balance Day Suggestions Modal */}
+      <BalanceSuggestionsModal
+        isOpen={balanceOpen}
+        onClose={() => setBalanceOpen(false)}
+        date={date}
+        defaultMealSlot={defaultMealSlot}
       />
     </div>
   );

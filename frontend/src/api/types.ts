@@ -407,3 +407,89 @@ export interface ShareToggleOut {
   target_user_id: number;
   enabled: boolean;
 }
+
+export type SuggestionFocus = 'auto' | 'protein' | 'fiber' | 'carbs' | 'balanced';
+
+export interface RemainingTargets {
+  calories_kcal: number;
+  protein_g: number;
+  carbs_g: number;
+  fat_g: number;
+  fiber_g: number;
+  sugar_g: number;
+  sodium_mg: number;
+}
+
+export interface LowMicronutrient {
+  key: string;
+  name: string;
+  unit: string;
+  percent_dv: number;
+  total_amount: number;
+  fda_daily_value: number;
+}
+
+export interface FoodSuggestionItem {
+  food_id: number;
+  name: string;
+  brand: string | null;
+  source: FoodSource;
+  category: string | null;
+  image_url: string | null;
+  owner_name: string | null;
+  recommended_quantity: number;
+  unit_type: UnitType;
+  portion_id: number | null;
+  unit_label: string;
+  resolved_grams: number | null;
+  calories_kcal: number;
+  protein_g: number;
+  carbs_g: number;
+  net_carbs_g: number;
+  fat_g: number;
+  fiber_g: number;
+  reasons: string[];
+  in_user_library: boolean;
+}
+
+export interface DailySuggestionsOut {
+  date: string;
+  focus: SuggestionFocus;
+  carb_mode: CarbMode;
+  gemini_enabled: boolean;
+  remaining: RemainingTargets;
+  highlights: string[];
+  low_micronutrients: LowMicronutrient[];
+  suggestions: FoodSuggestionItem[];
+}
+
+export interface AiMealSuggestionsRequest {
+  date?: string;
+  focus?: SuggestionFocus;
+  preferences?: string | null;
+}
+
+export interface AiMealIdeaItem {
+  name: string;
+  amount: string;
+  matched_food_id: number | null;
+}
+
+export interface AiMealIdea {
+  title: string;
+  meal_slot: MealSlot;
+  summary: string;
+  why_it_fits: string;
+  estimated_calories_kcal: number;
+  estimated_protein_g: number;
+  estimated_carbs_g: number;
+  estimated_fat_g: number;
+  estimated_fiber_g: number;
+  items: AiMealIdeaItem[];
+}
+
+export interface AiMealSuggestionsOut {
+  date: string;
+  focus: SuggestionFocus;
+  ideas: AiMealIdea[];
+}

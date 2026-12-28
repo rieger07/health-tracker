@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from datetime import date
 
-from fastapi import APIRouter, Depends, Query, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.database import get_db
 from app.models.user import User
 from app.schemas.diary import (
@@ -16,6 +18,12 @@ from app.schemas.diary import (
     FoodLogEntry,
     FoodLogUpdateIn,
 )
+from app.schemas.suggestions import (
+    AiMealSuggestionsOut,
+    AiMealSuggestionsRequest,
+    DailySuggestionsOut,
+    SuggestionFocus,
+)
 from app.services.auth import get_current_user
 from app.services.diary import (
     copy_day_logs,
@@ -24,6 +32,11 @@ from app.services.diary import (
     get_daily_diary,
     get_logs_summary,
     update_food_log,
+)
+from app.services.suggestions import (
+    generate_ai_meal_suggestions,
+    get_daily_suggestions,
+    prepare_ai_suggestions_prompt,
 )
 
 router = APIRouter(prefix="/logs", tags=["logs"])
@@ -56,6 +69,46 @@ def copy_day_route(
     db: Session = Depends(get_db),
 ) -> CopyDayResponse:
     return copy_day_logs(db, current_user, payload)
+
+
+@router.get("/suggestions", response_model=DailySuggestionsOut)
+def get_suggestions_route(
+    log_date: date | None = Query(default=None, alias="date"),
+    focus: SuggestionFocus = Query(default="auto"),
+    limit: int = Query(default=12, ge=1, le=30),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> DailySuggestionsOut:
+    target_date = log_date or date.today()
+    return get_daily_suggestions(db, current_user, target_date, focus=focus, limit=limit)
+
+
+@router.post("/suggestions/ai", response_model=AiMealSuggestionsOut)
+async def get_ai_suggestions_route(
+    payload: AiMealSuggestionsRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> AiMealSuggestionsOut:
+    if not settings.GEMINI_API_KEY:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Gemini API is not configured. Set GEMINI_API_KEY to enable AI meal suggestions.",
+        )
+    target_date = payload.date or date.today()
+    prompt, visible_food_ids = prepare_ai_suggestions_prompt(
+        db,
+        current_user,
+        target_date,
+        payload.focus,
+        payload.preferences,
+    )
+    return await run_in_threadpool(
+        generate_ai_meal_suggestions,
+        prompt,
+        target_date,
+        payload.focus,
+        visible_food_ids,
+    )
 
 
 @router.post("/", response_model=FoodLogEntry, status_code=status.HTTP_201_CREATED)
