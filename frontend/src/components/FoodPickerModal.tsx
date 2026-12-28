@@ -1,11 +1,29 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react';
+import type { ChangeEvent, KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { AlertCircle, ArrowLeft, Loader2, PenLine, Plus, Search, X } from 'lucide-react';
-import { ApiError, fetchFood, fetchGoals, searchFoods } from '../api/client';
-import type { FoodDetail, FoodSummary, UnitType, UserGoals } from '../api/types';
+import {
+  AlertCircle,
+  ArrowLeft,
+  Camera,
+  ImageUp,
+  Loader2,
+  PenLine,
+  Plus,
+  ScanBarcode,
+  Search,
+  X,
+} from 'lucide-react';
+import { ApiError, extractLabelImage, fetchFood, fetchGoals, searchFoods } from '../api/client';
+import type {
+  FoodDetail,
+  FoodSummary,
+  LabelExtractionDraft,
+  UnitType,
+  UserGoals,
+} from '../api/types';
 import { useAuth } from '../context/AuthContext';
+import { resizeImageForUpload } from '../utils/imageResize';
 import {
   computeNetCarbs,
   computeScaledMacros,
@@ -17,6 +35,8 @@ import {
 import { CustomFoodModal } from './CustomFoodModal';
 import { FoodThumbnail } from './FoodThumbnail';
 import { FractionInput } from './FractionInput';
+import { LabelCameraModal } from './LabelCameraModal';
+import { LabelReviewForm } from './LabelReviewForm';
 
 export interface FoodPickerSelection {
   food: FoodDetail;
@@ -154,8 +174,10 @@ export function FoodPickerModal({
 }: FoodPickerModalProps) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
-  const { user } = useAuth();
+  const { user, config } = useAuth();
+  const geminiEnabled = config?.gemini_enabled === true;
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const labelUploadInputRef = useRef<HTMLInputElement | null>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   const [query, setQuery] = useState('');
@@ -170,6 +192,11 @@ export function FoodPickerModal({
   const [customModalOpen, setCustomModalOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [extractingLabel, setExtractingLabel] = useState(false);
+  const [labelError, setLabelError] = useState<string | null>(null);
+  const [labelDraft, setLabelDraft] = useState<LabelExtractionDraft | null>(null);
+  const [labelReviewKey, setLabelReviewKey] = useState(0);
+  const [labelCameraOpen, setLabelCameraOpen] = useState(false);
 
   const debouncedQuery = searchState.q;
   const sourceGroup = searchState.sourceGroup;
@@ -202,6 +229,10 @@ export function FoodPickerModal({
     setCustomModalOpen(false);
     setSubmitting(false);
     setSubmitError(null);
+    setExtractingLabel(false);
+    setLabelError(null);
+    setLabelDraft(null);
+    setLabelCameraOpen(false);
 
     const timer = window.setTimeout(() => {
       searchInputRef.current?.focus();
@@ -210,15 +241,20 @@ export function FoodPickerModal({
   }, [isOpen]);
 
   useEffect(() => {
-    if (!isOpen || customModalOpen) return;
+    if (!isOpen || customModalOpen || labelCameraOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (labelDraft !== null) {
+          setLabelDraft(null);
+          setLabelError(null);
+          return;
+        }
         onClose();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isOpen, customModalOpen, onClose]);
+  }, [isOpen, customModalOpen, labelCameraOpen, labelDraft, onClose]);
 
   const searchQuery = useQuery<FoodSummary[]>({
     queryKey: ['food-search', searchState.q, searchState.sourceGroup ?? 'all', searchState.offset],
@@ -229,7 +265,7 @@ export function FoodPickerModal({
         limit: PAGE_SIZE,
         offset: searchState.offset,
       }),
-    enabled: isOpen && selectedFoodId === null,
+    enabled: isOpen && selectedFoodId === null && labelDraft === null,
     staleTime: 15_000,
   });
 
@@ -379,12 +415,64 @@ export function FoodPickerModal({
   };
 
   const handleBackToSearch = () => {
+    if (labelDraft !== null && selectedFoodId === null) {
+      setLabelDraft(null);
+      setLabelError(null);
+      window.setTimeout(() => {
+        searchInputRef.current?.focus();
+      }, 20);
+      return;
+    }
     setSelectedFoodId(null);
     setSelectedFoodDetail(null);
     setSubmitError(null);
     window.setTimeout(() => {
       searchInputRef.current?.focus();
     }, 20);
+  };
+
+  const extractLabelFromBlob = async (blob: Blob) => {
+    setExtractingLabel(true);
+    setLabelError(null);
+    try {
+      const draft = await extractLabelImage(blob, 'label.jpg');
+      setLabelDraft(
+        !draft.name && debouncedQuery ? { ...draft, name: debouncedQuery } : draft,
+      );
+      setLabelReviewKey((prev) => prev + 1);
+    } catch (err) {
+      if (err instanceof ApiError) {
+        setLabelError(err.detail);
+      } else if (err instanceof Error) {
+        setLabelError(err.message);
+      } else {
+        setLabelError('Failed to extract nutrition label.');
+      }
+    } finally {
+      setExtractingLabel(false);
+    }
+  };
+
+  const handleLabelFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    const resized = await resizeImageForUpload(file, 1600, 0.85);
+    await extractLabelFromBlob(resized);
+  };
+
+  const handleLabelFoodCreated = (food: FoodDetail) => {
+    setLabelDraft(null);
+    setLabelError(null);
+    void queryClient.invalidateQueries({ queryKey: ['food-search'] });
+    void queryClient.invalidateQueries({ queryKey: ['foods'] });
+    queryClient.setQueryData(['food-detail', food.id], food);
+    setSelectedFoodId(food.id);
+    setSelectedFoodDetail(food);
+    setQuantity(1);
+    setUnitKey('');
+    setSubmitError(null);
   };
 
   const handleCustomFoodCreated = (food: FoodDetail) => {
@@ -449,7 +537,7 @@ export function FoodPickerModal({
           {/* Header */}
           <div className="flex items-center justify-between gap-2 border-b border-zinc-200 px-4 py-3.5 dark:border-zinc-800">
             <div className="flex min-w-0 items-center gap-2">
-              {selectedFoodId !== null && (
+              {(selectedFoodId !== null || labelDraft !== null) && (
                 <button
                   type="button"
                   onClick={handleBackToSearch}
@@ -463,7 +551,11 @@ export function FoodPickerModal({
                 id="food-picker-title"
                 className="line-clamp-2 break-words text-base font-semibold leading-snug text-zinc-900 dark:text-zinc-100"
               >
-                {selectedFoodId !== null && activeFood ? activeFood.name : title}
+                {selectedFoodId !== null && activeFood
+                  ? activeFood.name
+                  : labelDraft !== null
+                    ? 'Review Scanned Label'
+                    : title}
               </h2>
             </div>
 
@@ -477,8 +569,30 @@ export function FoodPickerModal({
             </button>
           </div>
 
-          {/* Search View */}
-          {selectedFoodId === null ? (
+          {geminiEnabled && (
+            <input
+              ref={labelUploadInputRef}
+              type="file"
+              accept="image/*"
+              className="hidden"
+              onChange={(e) => void handleLabelFileChange(e)}
+            />
+          )}
+
+          {/* Label Review View */}
+          {selectedFoodId === null && labelDraft !== null ? (
+            <div className="flex-1 overflow-y-auto p-4">
+              <LabelReviewForm
+                key={labelReviewKey}
+                draft={labelDraft}
+                onSaved={handleLabelFoodCreated}
+                onCancel={() => {
+                  setLabelDraft(null);
+                  setLabelError(null);
+                }}
+              />
+            </div>
+          ) : selectedFoodId === null ? (
             <>
               <div className="space-y-2.5 border-b border-zinc-200 px-4 py-3 dark:border-zinc-800">
                 <div className="relative">
@@ -522,7 +636,7 @@ export function FoodPickerModal({
                   })}
                 </div>
 
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
                     {debouncedQuery
                       ? `Results for "${debouncedQuery}"`
@@ -536,15 +650,73 @@ export function FoodPickerModal({
                       </span>
                     )}
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => setCustomModalOpen(true)}
-                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-emerald-600/30 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-800 transition-colors hover:bg-emerald-100 dark:border-emerald-500/30 dark:bg-emerald-950/60 dark:text-emerald-300 dark:hover:bg-emerald-950"
-                  >
-                    <Plus className="h-3.5 w-3.5" />
-                    <span>Create Custom Food</span>
-                  </button>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {geminiEnabled ? (
+                      <>
+                        <button
+                          type="button"
+                          disabled={extractingLabel}
+                          onClick={() => setLabelCameraOpen(true)}
+                          className="inline-flex shrink-0 items-center gap-1 rounded-md border border-emerald-600/30 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-800 transition-colors hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-60 dark:border-emerald-500/30 dark:bg-emerald-950/60 dark:text-emerald-300 dark:hover:bg-emerald-950"
+                        >
+                          {extractingLabel ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Camera className="h-3.5 w-3.5" />
+                          )}
+                          <span>{extractingLabel ? 'Scanning…' : 'Scan Label'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={extractingLabel}
+                          onClick={() => labelUploadInputRef.current?.click()}
+                          aria-label="Upload nutrition label image"
+                          title="Upload label image"
+                          className="inline-flex shrink-0 items-center justify-center rounded-md border border-zinc-300 bg-white p-1 text-zinc-600 transition-colors hover:bg-zinc-50 hover:text-zinc-900 disabled:cursor-not-allowed disabled:opacity-60 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+                        >
+                          <ImageUp className="h-3.5 w-3.5" />
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onClose();
+                          navigate('/scan');
+                        }}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-zinc-300 bg-white px-2.5 py-1 text-xs font-medium text-zinc-700 transition-colors hover:bg-zinc-50 hover:text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-300 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+                      >
+                        <ScanBarcode className="h-3.5 w-3.5" />
+                        <span>Scan Barcode</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setCustomModalOpen(true)}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-md border border-emerald-600/30 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-800 transition-colors hover:bg-emerald-100 dark:border-emerald-500/30 dark:bg-emerald-950/60 dark:text-emerald-300 dark:hover:bg-emerald-950"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      <span>Create Custom Food</span>
+                    </button>
+                  </div>
                 </div>
+
+                {extractingLabel && (
+                  <div className="flex items-center gap-2 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-800 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                    <span>Extracting nutrition label with Gemini…</span>
+                  </div>
+                )}
+
+                {labelError && (
+                  <div
+                    role="alert"
+                    className="flex items-start gap-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300"
+                  >
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                    <span>{labelError}</span>
+                  </div>
+                )}
               </div>
 
               <div className="min-h-[280px] flex-1 overflow-y-auto">
@@ -567,15 +739,34 @@ export function FoodPickerModal({
                           ? `No foods found in ${activeSourceLabel}.`
                           : 'No recent foods yet. Search above or create a custom food.'}
                     </p>
-                    {debouncedQuery && (
-                      <button
-                        type="button"
-                        onClick={() => setCustomModalOpen(true)}
-                        className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3.5 py-2 text-sm font-medium text-white transition-colors hover:bg-emerald-700"
-                      >
-                        <Plus className="h-4 w-4" />
-                        <span>Create &quot;{debouncedQuery}&quot; as Custom Food</span>
-                      </button>
+                    {(debouncedQuery || geminiEnabled) && (
+                      <div className="flex flex-wrap items-center justify-center gap-2">
+                        {geminiEnabled && (
+                          <button
+                            type="button"
+                            disabled={extractingLabel}
+                            onClick={() => setLabelCameraOpen(true)}
+                            className="inline-flex items-center gap-1.5 rounded-md border border-emerald-600/30 bg-emerald-50 px-3.5 py-2 text-sm font-medium text-emerald-800 transition-colors hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-60 dark:border-emerald-500/30 dark:bg-emerald-950/60 dark:text-emerald-300 dark:hover:bg-emerald-950"
+                          >
+                            {extractingLabel ? (
+                              <Loader2 className="h-4 w-4 animate-spin" />
+                            ) : (
+                              <Camera className="h-4 w-4" />
+                            )}
+                            <span>{extractingLabel ? 'Scanning…' : 'Scan Label'}</span>
+                          </button>
+                        )}
+                        {debouncedQuery && (
+                          <button
+                            type="button"
+                            onClick={() => setCustomModalOpen(true)}
+                            className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3.5 py-2 text-sm font-medium text-white transition-colors hover:bg-emerald-700"
+                          >
+                            <Plus className="h-4 w-4" />
+                            <span>Create &quot;{debouncedQuery}&quot; as Custom Food</span>
+                          </button>
+                        )}
+                      </div>
                     )}
                   </div>
                 ) : (
@@ -903,6 +1094,19 @@ export function FoodPickerModal({
         onClose={() => setCustomModalOpen(false)}
         onCreated={handleCustomFoodCreated}
         initialName={debouncedQuery}
+      />
+
+      <LabelCameraModal
+        isOpen={labelCameraOpen}
+        onClose={() => setLabelCameraOpen(false)}
+        onCapture={(blob) => {
+          setLabelCameraOpen(false);
+          void extractLabelFromBlob(blob);
+        }}
+        onUploadFallback={() => {
+          setLabelCameraOpen(false);
+          labelUploadInputRef.current?.click();
+        }}
       />
     </>
   );

@@ -33,6 +33,7 @@ import type {
 import { BarcodeCamera } from '../components/BarcodeCamera';
 import { FractionInput } from '../components/FractionInput';
 import { ImageUploadControl } from '../components/ImageUploadControl';
+import { LabelCameraModal } from '../components/LabelCameraModal';
 import { LabelReviewForm } from '../components/LabelReviewForm';
 import { useAuth } from '../context/AuthContext';
 import { decodeBarcodeFromImageFile } from '../utils/barcodeImage';
@@ -140,11 +141,11 @@ export function ScannerPage() {
   const foodIdParam = searchParams.get('foodId');
 
   const barcodeUploadInputRef = useRef<HTMLInputElement | null>(null);
-  const labelCameraInputRef = useRef<HTMLInputElement | null>(null);
   const labelUploadInputRef = useRef<HTMLInputElement | null>(null);
   const labelTargetFoodRef = useRef<FoodDetail | null>(null);
 
   const [cameraOpen, setCameraOpen] = useState(false);
+  const [labelCameraOpen, setLabelCameraOpen] = useState(false);
   const [barcodeInput, setBarcodeInput] = useState('');
   const [lookingUp, setLookingUp] = useState(false);
   const [decodingBarcodeImage, setDecodingBarcodeImage] = useState(false);
@@ -329,20 +330,15 @@ export function ScannerPage() {
   const triggerLabelPicker = (mode: 'camera' | 'upload', targetFood: FoodDetail | null) => {
     labelTargetFoodRef.current = targetFood;
     if (mode === 'camera') {
-      labelCameraInputRef.current?.click();
+      // Free the barcode camera stream before opening the label camera modal.
+      setCameraOpen(false);
+      setLabelCameraOpen(true);
     } else {
       labelUploadInputRef.current?.click();
     }
   };
 
-  const handleLabelFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-
-    const targetFood = labelTargetFoodRef.current;
-    labelTargetFoodRef.current = null;
-
+  const extractLabelFromBlob = async (blob: Blob, targetFood: FoodDetail | null) => {
     setExtractingLabel(true);
     setLabelError(null);
     setReviewDraft(null);
@@ -350,10 +346,9 @@ export function ScannerPage() {
     setLogSuccess(null);
 
     try {
-      const resized = await resizeImageForUpload(file, 1600, 0.85);
       const barcode =
         targetFood?.barcode || lookupResult?.barcode || barcodeInput.trim() || undefined;
-      const draft = await extractLabelImage(resized, 'label.jpg', barcode);
+      const draft = await extractLabelImage(blob, 'label.jpg', barcode);
       const mergedDraft: LabelExtractionDraft = targetFood
         ? {
             ...draft,
@@ -369,6 +364,25 @@ export function ScannerPage() {
     } catch (err) {
       setLabelError(getErrorMessage(err, 'Failed to extract nutrition label.'));
     } finally {
+      setExtractingLabel(false);
+    }
+  };
+
+  const handleLabelFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    const targetFood = labelTargetFoodRef.current;
+    labelTargetFoodRef.current = null;
+
+    setExtractingLabel(true);
+    setLabelError(null);
+    try {
+      const resized = await resizeImageForUpload(file, 1600, 0.85);
+      await extractLabelFromBlob(resized, targetFood);
+    } catch (err) {
+      setLabelError(getErrorMessage(err, 'Failed to extract nutrition label.'));
       setExtractingLabel(false);
     }
   };
@@ -510,25 +524,15 @@ export function ScannerPage() {
         onChange={(e) => void handleBarcodeImageChange(e)}
       />
 
-      {/* Hidden label inputs (camera vs gallery upload) */}
+      {/* Hidden label gallery upload input (no capture attribute) */}
       {geminiEnabled && (
-        <>
-          <input
-            ref={labelCameraInputRef}
-            type="file"
-            accept="image/*"
-            capture="environment"
-            className="hidden"
-            onChange={(e) => void handleLabelFileChange(e)}
-          />
-          <input
-            ref={labelUploadInputRef}
-            type="file"
-            accept="image/*"
-            className="hidden"
-            onChange={(e) => void handleLabelFileChange(e)}
-          />
-        </>
+        <input
+          ref={labelUploadInputRef}
+          type="file"
+          accept="image/*"
+          className="hidden"
+          onChange={(e) => void handleLabelFileChange(e)}
+        />
       )}
 
       {/* Live Barcode Camera */}
@@ -1035,6 +1039,26 @@ export function ScannerPage() {
             </button>
           </div>
         </div>
+      )}
+
+      {geminiEnabled && (
+        <LabelCameraModal
+          isOpen={labelCameraOpen}
+          onClose={() => {
+            setLabelCameraOpen(false);
+            labelTargetFoodRef.current = null;
+          }}
+          onCapture={(blob) => {
+            const target = labelTargetFoodRef.current;
+            labelTargetFoodRef.current = null;
+            setLabelCameraOpen(false);
+            void extractLabelFromBlob(blob, target);
+          }}
+          onUploadFallback={() => {
+            setLabelCameraOpen(false);
+            labelUploadInputRef.current?.click();
+          }}
+        />
       )}
     </div>
   );

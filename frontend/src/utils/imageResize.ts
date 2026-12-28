@@ -1,5 +1,6 @@
 const DEFAULT_MAX_DIMENSION = 1600;
 const DEFAULT_QUALITY = 0.85;
+const LARGE_IMAGE_BYTES = 1_000_000;
 
 function isCanvasSupported(): boolean {
   return typeof document !== 'undefined' && typeof document.createElement === 'function';
@@ -71,10 +72,23 @@ export async function resizeImageForUpload(
   let srcWidth = 0;
   let srcHeight = 0;
   let cleanup: (() => void) | null = null;
+  let canvas: HTMLCanvasElement | null = null;
 
   try {
     if (typeof createImageBitmap === 'function') {
-      const bitmap = await createImageBitmap(file);
+      let bitmap: ImageBitmap;
+      if (file.size >= LARGE_IMAGE_BYTES) {
+        try {
+          bitmap = await createImageBitmap(file, {
+            resizeWidth: maxDimension,
+            resizeQuality: 'medium',
+          });
+        } catch {
+          bitmap = await createImageBitmap(file);
+        }
+      } else {
+        bitmap = await createImageBitmap(file);
+      }
       source = bitmap;
       srcWidth = bitmap.width;
       srcHeight = bitmap.height;
@@ -94,7 +108,7 @@ export async function resizeImageForUpload(
     }
 
     const target = computeTargetDimensions(srcWidth, srcHeight, maxDimension);
-    const canvas = document.createElement('canvas');
+    canvas = document.createElement('canvas');
     canvas.width = target.width;
     canvas.height = target.height;
 
@@ -112,6 +126,10 @@ export async function resizeImageForUpload(
   } catch {
     return file;
   } finally {
+    if (canvas) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
     cleanup?.();
   }
 }
