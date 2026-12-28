@@ -3,6 +3,8 @@ import type {
   AiMealSuggestionsRequest,
   AppConfig,
   BarcodeLookupResult,
+  BodyProfileOut,
+  BodyProfileUpdateInput,
   ChangePasswordInput,
   DailyDiaryOut,
   DailySuggestionsOut,
@@ -18,6 +20,7 @@ import type {
   LabelExtractionDraft,
   LoginInput,
   MealSlot,
+  NutritionStatsOut,
   RecipeDetail,
   RecipeSummary,
   RecipeWriteInput,
@@ -316,6 +319,10 @@ export function fetchLogsSummary(days = 30): Promise<DailySummaryPoint[]> {
   return apiFetch<DailySummaryPoint[]>(`/api/logs/summary${buildQuery({ days })}`);
 }
 
+export function fetchNutritionStats(days = 30): Promise<NutritionStatsOut> {
+  return apiFetch<NutritionStatsOut>(`/api/logs/stats${buildQuery({ days })}`);
+}
+
 export function fetchDailySuggestions(
   params: { date?: string; focus?: SuggestionFocus; limit?: number } = {},
 ): Promise<DailySuggestionsOut> {
@@ -367,5 +374,17 @@ export function updateSharing(targetUserId: number, enabled: boolean): Promise<S
   return apiFetch<ShareToggleOut>(`/api/sharing/${targetUserId}`, {
     method: 'PUT',
     body: JSON.stringify({ enabled }),
+  });
+}
+
+// Body Profile
+export function fetchBodyProfile(): Promise<BodyProfileOut> {
+  return apiFetch<BodyProfileOut>('/api/profile/body');
+}
+
+export function updateBodyProfile(input: BodyProfileUpdateInput): Promise<BodyProfileOut> {
+  return apiFetch<BodyProfileOut>('/api/profile/body', {
+    method: 'PUT',
+    body: JSON.stringify(input),
   });
 }

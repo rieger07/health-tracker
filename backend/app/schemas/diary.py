@@ -120,7 +120,85 @@ class DailySummaryPoint(BaseModel):
     net_carbs_g: float = 0.0
     fat_g: float
     fiber_g: float
+    sugar_g: float = 0.0
+    sodium_mg: float = 0.0
     entry_count: int
+
+
+KpiDirection = Literal["range", "minimum", "limit"]
+KpiKey = Literal["calories", "protein", "carbs", "fat", "fiber", "sugar", "sodium"]
+
+
+class KpiMetricSummary(BaseModel):
+    key: KpiKey
+    label: str
+    unit: Literal["kcal", "g", "mg"]
+    direction: KpiDirection
+    daily_average: float
+    goal: float
+    days_met: int
+    logged_days: int
+    adherence_pct: float
+    current_streak: int
+    trend_pct: float | None = None
+
+
+class DailyKpiPoint(BaseModel):
+    date: date
+    entry_count: int
+    calories_kcal: float
+    protein_g: float
+    carbs_g: float
+    net_carbs_g: float
+    fat_g: float
+    fiber_g: float
+    sugar_g: float
+    added_sugar_g: float
+    saturated_fat_g: float
+    sodium_mg: float
+    goal_calories_kcal: float
+    goal_protein_g: float
+    goal_carbs_g: float
+    goal_fat_g: float
+    goal_fiber_g: float
+    goal_sugar_g: float
+    goal_sodium_mg: float
+    met_calories: bool
+    met_protein: bool
+    met_carbs: bool
+    met_fat: bool
+    met_fiber: bool
+    met_sugar: bool
+    met_sodium: bool
+    goals_met_count: int
+    overall_score_pct: float
+
+
+class MicroTrendItem(BaseModel):
+    key: str
+    name: str
+    unit: str
+    category: str
+    avg_daily_amount: float
+    fda_daily_value: float | None = None
+    avg_percent_dv: float | None = None
+    days_hit_80pct: int
+    logged_days: int
+
+
+class NutritionStatsOut(BaseModel):
+    days: int
+    start_date: date
+    end_date: date
+    logged_days: int
+    logging_streak_days: int
+    longest_streak_days: int
+    overall_adherence_pct: float
+    carb_mode: Literal["total", "net"]
+    goals: UserGoalOut
+    kpis: list[KpiMetricSummary]
+    daily: list[DailyKpiPoint]
+    micronutrient_averages: list[MicroTrendItem]
 
 
 class WeightLogCreateIn(BaseModel):

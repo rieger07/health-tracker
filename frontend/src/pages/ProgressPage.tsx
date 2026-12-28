@@ -1,16 +1,17 @@
 import { useMemo, useState } from 'react';
 import type { FormEvent } from 'react';
+import { Link } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertCircle,
   Loader2,
   Plus,
   Scale,
+  SlidersHorizontal,
   Trash2,
+  X,
 } from 'lucide-react';
 import {
-  Bar,
-  BarChart,
   CartesianGrid,
   ComposedChart,
   Line,
@@ -25,10 +26,13 @@ import {
   ApiError,
   createWeightEntry,
   deleteWeightEntry,
-  fetchGoals,
-  fetchLogsSummary,
+  fetchBodyProfile,
   fetchWeightHistory,
+  updateBodyProfile,
 } from '../api/client';
+import type { BodyProfileOut } from '../api/types';
+import { BodyMetricsPanel } from '../components/BodyMetricsPanel';
+import { KpiTrendsPanel } from '../components/KpiTrendsPanel';
 import { useAuth } from '../context/AuthContext';
 import {
   KG_TO_LB,
@@ -37,12 +41,34 @@ import {
   todayIsoDate,
 } from '../utils/units';
 
-type RangeDays = 7 | 30 | 90;
+type RangeDays = 7 | 14 | 30 | 90;
+type ActiveTab = 'kpi' | 'weight';
 
 const RANGE_OPTIONS: Array<{ value: RangeDays; label: string }> = [
   { value: 7, label: '7d' },
+  { value: 14, label: '14d' },
   { value: 30, label: '30d' },
   { value: 90, label: '90d' },
+];
+
+const NUTRITION_KPI_TOGGLES: Array<{ key: string; label: string }> = [
+  { key: 'calories', label: 'Calories' },
+  { key: 'protein', label: 'Protein' },
+  { key: 'carbs', label: 'Carbs / Net Carbs' },
+  { key: 'fat', label: 'Fat' },
+  { key: 'fiber', label: 'Fiber' },
+  { key: 'sugar', label: 'Sugar' },
+  { key: 'sodium', label: 'Sodium' },
+];
+
+const BODY_METRIC_TOGGLES: Array<{ key: string; label: string }> = [
+  { key: 'bmi', label: 'BMI' },
+  { key: 'bmr', label: 'BMR' },
+  { key: 'tdee', label: 'TDEE' },
+  { key: 'goal_weight', label: 'Goal Weight' },
+  { key: 'whtr', label: 'Waist-to-Height' },
+  { key: 'body_fat', label: 'Body Fat %' },
+  { key: 'protein_per_weight', label: 'Protein / Weight' },
 ];
 
 interface WeightChartPoint {
@@ -50,12 +76,6 @@ interface WeightChartPoint {
   label: string;
   actual: number | null;
   avg7d: number | null;
-}
-
-interface CalorieChartPoint {
-  date: string;
-  label: string;
-  calories: number;
 }
 
 function shortDateLabel(isoDate: string): string {
@@ -82,25 +102,56 @@ export function ProgressPage() {
   const unitSystem: 'metric' | 'imperial' = user?.unit_system ?? 'imperial';
   const weightUnitLabel = unitSystem === 'imperial' ? 'lb' : 'kg';
 
+  const [activeTab, setActiveTab] = useState<ActiveTab>('kpi');
   const [days, setDays] = useState<RangeDays>(30);
+  const [customizeOpen, setCustomizeOpen] = useState(false);
+  const [toggleError, setToggleError] = useState<string | null>(null);
+
   const [logDate, setLogDate] = useState<string>(() => todayIsoDate());
   const [weightInput, setWeightInput] = useState('');
   const [note, setNote] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
 
+  const bodyProfileQuery = useQuery<BodyProfileOut>({
+    queryKey: ['body-profile'],
+    queryFn: fetchBodyProfile,
+  });
+  const bodyProfile = bodyProfileQuery.data;
+  const visibleMetrics = bodyProfile?.visible_metrics;
+
+  const toggleMetricMutation = useMutation({
+    mutationFn: ({ key, enabled }: { key: string; enabled: boolean }) =>
+      updateBodyProfile({ visible_metrics: { [key]: enabled } }),
+    onMutate: async ({ key, enabled }) => {
+      setToggleError(null);
+      await queryClient.cancelQueries({ queryKey: ['body-profile'] });
+      const previous = queryClient.getQueryData<BodyProfileOut>(['body-profile']);
+      if (previous) {
+        queryClient.setQueryData<BodyProfileOut>(['body-profile'], {
+          ...previous,
+          visible_metrics: {
+            ...previous.visible_metrics,
+            [key]: enabled,
+          },
+        });
+      }
+      return { previous };
+    },
+    onSuccess: (updated) => {
+      queryClient.setQueryData(['body-profile'], updated);
+    },
+    onError: (err, _vars, context) => {
+      if (context?.previous) {
+        queryClient.setQueryData(['body-profile'], context.previous);
+      }
+      setToggleError(getErrorMessage(err, 'Failed to update metric visibility.'));
+    },
+  });
+
   const weightQuery = useQuery({
     queryKey: ['weight-history', days],
     queryFn: () => fetchWeightHistory(days),
-  });
-
-  const logsSummaryQuery = useQuery({
-    queryKey: ['logs-summary', days],
-    queryFn: () => fetchLogsSummary(days),
-  });
-
-  const goalsQuery = useQuery({
-    queryKey: ['goals'],
-    queryFn: fetchGoals,
+    enabled: activeTab === 'weight',
   });
 
   const addWeightMutation = useMutation({
@@ -109,7 +160,10 @@ export function ProgressPage() {
       setWeightInput('');
       setNote('');
       setFormError(null);
-      void queryClient.invalidateQueries({ queryKey: ['weight-history'] });
+      void Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['weight-history'] }),
+        queryClient.invalidateQueries({ queryKey: ['body-profile'] }),
+      ]);
     },
     onError: (err) => {
       setFormError(getErrorMessage(err, 'Failed to save weight entry.'));
@@ -119,7 +173,10 @@ export function ProgressPage() {
   const deleteWeightMutation = useMutation({
     mutationFn: deleteWeightEntry,
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['weight-history'] });
+      void Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['weight-history'] }),
+        queryClient.invalidateQueries({ queryKey: ['body-profile'] }),
+      ]);
     },
   });
 
@@ -172,340 +229,455 @@ export function ProgressPage() {
     return Array.from(map.values()).sort((a, b) => a.date.localeCompare(b.date));
   }, [weightQuery.data, unitSystem]);
 
-  const calorieChartData: CalorieChartPoint[] = useMemo(() => {
-    return (logsSummaryQuery.data ?? []).map((point) => ({
-      date: point.date,
-      label: shortDateLabel(point.date),
-      calories: Math.round(point.calories_kcal),
-    }));
-  }, [logsSummaryQuery.data]);
-
   const sortedEntries = useMemo(() => {
     const list = weightQuery.data?.entries ?? [];
     return [...list].sort((a, b) => b.log_date.localeCompare(a.log_date));
   }, [weightQuery.data]);
 
-  const calorieGoal = goalsQuery.data?.calories_kcal ?? 0;
+  const goalWeightDisplay = useMemo(() => {
+    if (
+      bodyProfile?.goal_weight_kg === null ||
+      bodyProfile?.goal_weight_kg === undefined ||
+      visibleMetrics?.goal_weight === false
+    ) {
+      return null;
+    }
+    return displayWeightValue(bodyProfile.goal_weight_kg, unitSystem);
+  }, [bodyProfile?.goal_weight_kg, visibleMetrics?.goal_weight, unitSystem]);
 
   return (
     <div className="space-y-6">
-      {/* Header & Range Selector */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      {/* Header & Controls */}
+      <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
-            Progress
+            Stats
           </h1>
           <p className="text-sm text-zinc-500 dark:text-zinc-400">
-            Weight trend, 7-day moving average, and daily calorie intake.
+            KPI adherence, macro &amp; limit trends, and body weight.
           </p>
         </div>
 
-        <div
-          role="group"
-          aria-label="Time range"
-          className="inline-flex rounded-md border border-zinc-200 bg-white p-1 dark:border-zinc-800 dark:bg-zinc-900"
-        >
-          {RANGE_OPTIONS.map((option) => (
+        <div className="flex flex-wrap items-center gap-2">
+          {/* Segmented View Tabs */}
+          <div
+            role="tablist"
+            aria-label="Stats view"
+            className="inline-flex rounded-md border border-zinc-200 bg-white p-1 dark:border-zinc-800 dark:bg-zinc-900"
+          >
             <button
-              key={option.value}
               type="button"
-              onClick={() => setDays(option.value)}
+              role="tab"
+              aria-selected={activeTab === 'kpi'}
+              onClick={() => setActiveTab('kpi')}
               className={[
                 'rounded-sm px-3 py-1 text-xs font-medium transition-colors',
-                days === option.value
+                activeTab === 'kpi'
                   ? 'bg-emerald-600 text-white'
                   : 'text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100',
               ].join(' ')}
             >
-              {option.label}
+              KPI Trends
             </button>
-          ))}
-        </div>
-      </div>
-
-      {/* Log Weight Form */}
-      <form
-        onSubmit={handleAddWeight}
-        className="rounded-lg border border-zinc-200 bg-white p-4 shadow-xs dark:border-zinc-800 dark:bg-zinc-900"
-      >
-        <div className="mb-3 flex items-center gap-2">
-          <Scale className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-          <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">Log Weight</h2>
-        </div>
-
-        <div className="grid gap-3 sm:grid-cols-[10rem_9rem_1fr_auto] sm:items-end">
-          <div>
-            <label htmlFor="weight-date" className={LABEL_CLASS}>
-              Date
-            </label>
-            <input
-              id="weight-date"
-              type="date"
-              required
-              value={logDate}
-              onChange={(e) => setLogDate(e.target.value)}
-              className={`${INPUT_CLASS} tabular-nums`}
-            />
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'weight'}
+              onClick={() => setActiveTab('weight')}
+              className={[
+                'rounded-sm px-3 py-1 text-xs font-medium transition-colors',
+                activeTab === 'weight'
+                  ? 'bg-emerald-600 text-white'
+                  : 'text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100',
+              ].join(' ')}
+            >
+              Weight
+            </button>
           </div>
 
-          <div>
-            <label htmlFor="weight-value" className={LABEL_CLASS}>
-              Weight ({weightUnitLabel})
-            </label>
-            <input
-              id="weight-value"
-              type="number"
-              step="0.1"
-              min="0"
-              required
-              value={weightInput}
-              onChange={(e) => setWeightInput(e.target.value)}
-              placeholder={unitSystem === 'imperial' ? 'e.g., 175.4' : 'e.g., 79.5'}
-              className={`${INPUT_CLASS} tabular-nums`}
-            />
-          </div>
-
-          <div>
-            <label htmlFor="weight-note" className={LABEL_CLASS}>
-              Note (optional)
-            </label>
-            <input
-              id="weight-note"
-              type="text"
-              value={note}
-              onChange={(e) => setNote(e.target.value)}
-              placeholder="e.g., Morning weigh-in"
-              className={INPUT_CLASS}
-            />
-          </div>
-
-          <button
-            type="submit"
-            disabled={addWeightMutation.isPending}
-            className="inline-flex h-[38px] items-center justify-center gap-1.5 rounded-md bg-emerald-600 px-4 text-sm font-medium text-white transition-colors hover:bg-emerald-700 disabled:opacity-60"
+          {/* Time Range Selector */}
+          <div
+            role="group"
+            aria-label="Time range"
+            className="inline-flex rounded-md border border-zinc-200 bg-white p-1 dark:border-zinc-800 dark:bg-zinc-900"
           >
-            {addWeightMutation.isPending ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
-            ) : (
-              <Plus className="h-4 w-4" />
-            )}
-            <span>Save</span>
+            {RANGE_OPTIONS.map((option) => (
+              <button
+                key={option.value}
+                type="button"
+                onClick={() => setDays(option.value)}
+                className={[
+                  'rounded-sm px-2.5 py-1 text-xs font-medium transition-colors',
+                  days === option.value
+                    ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900'
+                    : 'text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100',
+                ].join(' ')}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
+
+          {/* Customize Button */}
+          <button
+            type="button"
+            onClick={() => setCustomizeOpen((prev) => !prev)}
+            aria-expanded={customizeOpen}
+            className={[
+              'inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors',
+              customizeOpen
+                ? 'border-emerald-600 bg-emerald-50 text-emerald-800 dark:border-emerald-500 dark:bg-emerald-950/60 dark:text-emerald-300'
+                : 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800',
+            ].join(' ')}
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5" />
+            <span>Customize</span>
           </button>
         </div>
-
-        {formError && (
-          <div
-            role="alert"
-            className="mt-3 flex items-start gap-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300"
-          >
-            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-            <span>{formError}</span>
-          </div>
-        )}
-      </form>
-
-      {/* Weight Chart */}
-      <div className="rounded-lg border border-zinc-200 bg-white p-4 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-            Weight ({weightUnitLabel}) — Last {days} Days
-          </h2>
-          <div className="flex items-center gap-4 text-xs text-zinc-500 dark:text-zinc-400">
-            <span className="flex items-center gap-1.5">
-              <span className="h-2 w-2 rounded-full bg-zinc-500 dark:bg-zinc-400" />
-              Entry
-            </span>
-            <span className="flex items-center gap-1.5">
-              <span className="h-0.5 w-4 bg-emerald-500" />
-              7d Avg
-            </span>
-          </div>
-        </div>
-
-        {weightQuery.isPending ? (
-          <div className="flex h-[280px] items-center justify-center text-sm text-zinc-500">
-            <Loader2 className="mr-2 h-4 w-4 animate-spin text-emerald-600" />
-            <span>Loading weight history…</span>
-          </div>
-        ) : weightChartData.length === 0 ? (
-          <div className="flex h-[280px] items-center justify-center text-sm text-zinc-500 dark:text-zinc-400">
-            No weight entries recorded in this period.
-          </div>
-        ) : (
-          <ResponsiveContainer width="100%" height={280}>
-            <ComposedChart data={weightChartData} margin={{ top: 8, right: 16, bottom: 8, left: 0 }}>
-              <CartesianGrid strokeDasharray="3 3" stroke="rgba(113,113,122,0.22)" />
-              <XAxis
-                dataKey="label"
-                tick={{ fontSize: 11, fill: '#71717a' }}
-                axisLine={{ stroke: 'rgba(113,113,122,0.3)' }}
-                tickLine={false}
-              />
-              <YAxis
-                domain={['auto', 'auto']}
-                tick={{ fontSize: 11, fill: '#71717a' }}
-                axisLine={{ stroke: 'rgba(113,113,122,0.3)' }}
-                tickLine={false}
-                width={46}
-              />
-              <Tooltip
-                contentStyle={{
-                  backgroundColor: '#18181b',
-                  borderColor: '#3f3f46',
-                  borderRadius: '0.5rem',
-                  color: '#f4f4f5',
-                  fontSize: '12px',
-                }}
-                formatter={(value, name) => {
-                  const num = typeof value === 'number' ? value : Number(value);
-                  const display = Number.isFinite(num)
-                    ? `${num.toFixed(1)} ${weightUnitLabel}`
-                    : String(value ?? '');
-                  const label = name === 'avg7d' ? '7d Moving Avg' : 'Weight';
-                  return [display, label];
-                }}
-              />
-              <Line
-                type="monotone"
-                dataKey="avg7d"
-                stroke="#10b981"
-                strokeWidth={2.5}
-                dot={false}
-                connectNulls
-                isAnimationActive={false}
-              />
-              <Scatter dataKey="actual" fill="#71717a" isAnimationActive={false} />
-            </ComposedChart>
-          </ResponsiveContainer>
-        )}
       </div>
 
-      {/* Calorie Intake Chart */}
-      <div className="rounded-lg border border-zinc-200 bg-white p-4 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-            Daily Calories — Last {days} Days
-          </h2>
-          {calorieGoal > 0 && (
-            <span className="text-xs tabular-nums text-zinc-500 dark:text-zinc-400">
-              Goal: {Math.round(calorieGoal)} kcal
-            </span>
-          )}
-        </div>
-
-        {logsSummaryQuery.isPending ? (
-          <div className="flex h-[280px] items-center justify-center text-sm text-zinc-500">
-            <Loader2 className="mr-2 h-4 w-4 animate-spin text-emerald-600" />
-            <span>Loading calorie history…</span>
-          </div>
-        ) : calorieChartData.length === 0 ? (
-          <div className="flex h-[280px] items-center justify-center text-sm text-zinc-500 dark:text-zinc-400">
-            No logged meals in this period.
-          </div>
-        ) : (
-          <ResponsiveContainer width="100%" height={280}>
-            <BarChart data={calorieChartData} margin={{ top: 8, right: 16, bottom: 8, left: 0 }}>
-              <CartesianGrid strokeDasharray="3 3" stroke="rgba(113,113,122,0.22)" />
-              <XAxis
-                dataKey="label"
-                tick={{ fontSize: 11, fill: '#71717a' }}
-                axisLine={{ stroke: 'rgba(113,113,122,0.3)' }}
-                tickLine={false}
-              />
-              <YAxis
-                tick={{ fontSize: 11, fill: '#71717a' }}
-                axisLine={{ stroke: 'rgba(113,113,122,0.3)' }}
-                tickLine={false}
-                width={48}
-              />
-              <Tooltip
-                contentStyle={{
-                  backgroundColor: '#18181b',
-                  borderColor: '#3f3f46',
-                  borderRadius: '0.5rem',
-                  color: '#f4f4f5',
-                  fontSize: '12px',
-                }}
-                formatter={(value) => {
-                  const num = typeof value === 'number' ? value : Number(value);
-                  return [
-                    Number.isFinite(num) ? `${Math.round(num)} kcal` : String(value ?? ''),
-                    'Intake',
-                  ];
-                }}
-              />
-              {calorieGoal > 0 && (
-                <ReferenceLine
-                  y={calorieGoal}
-                  stroke="#f59e0b"
-                  strokeDasharray="4 4"
-                  strokeWidth={1.5}
-                />
-              )}
-              <Bar
-                dataKey="calories"
-                fill="#10b981"
-                radius={[4, 4, 0, 0]}
-                isAnimationActive={false}
-              />
-            </BarChart>
-          </ResponsiveContainer>
-        )}
-      </div>
-
-      {/* Recent Weight Entries */}
-      <div className="rounded-lg border border-zinc-200 bg-white shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
-        <div className="border-b border-zinc-200 px-4 py-3 dark:border-zinc-800">
-          <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-            Recent Weight Entries
-          </h2>
-        </div>
-
-        {sortedEntries.length === 0 ? (
-          <p className="p-4 text-sm text-zinc-500 dark:text-zinc-400">No entries yet.</p>
-        ) : (
-          <ul className="divide-y divide-zinc-200 dark:divide-zinc-800">
-            {sortedEntries.map((entry) => {
-              const isDeleting =
-                deleteWeightMutation.isPending && deleteWeightMutation.variables === entry.id;
-              return (
-                <li
-                  key={entry.id}
-                  className="flex items-center justify-between gap-3 px-4 py-3 text-sm"
+      {/* Metric Visibility Drawer */}
+      {customizeOpen && (
+        <div className="space-y-4 rounded-lg border border-zinc-200 bg-white p-4 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 pb-2.5 dark:border-zinc-800">
+            <div>
+              <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                Visible Metrics
+              </h2>
+              <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                Changes save automatically to your account.{' '}
+                <Link
+                  to="/settings#body-profile"
+                  className="font-medium text-emerald-700 hover:underline dark:text-emerald-400"
                 >
-                  <div className="min-w-0">
-                    <p className="font-medium tabular-nums text-zinc-900 dark:text-zinc-100">
-                      {formatWeight(entry.weight_kg, unitSystem)}
-                      <span className="ml-2 text-xs font-normal text-zinc-500 dark:text-zinc-400">
-                        {entry.log_date}
-                      </span>
-                    </p>
-                    {entry.note && (
-                      <p className="truncate text-xs text-zinc-500 dark:text-zinc-400">
-                        {entry.note}
-                      </p>
-                    )}
-                  </div>
+                  Edit measurements
+                </Link>
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setCustomizeOpen(false)}
+              aria-label="Close customize panel"
+              className="rounded-md p-1 text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
 
-                  <button
-                    type="button"
-                    onClick={() => deleteWeightMutation.mutate(entry.id)}
-                    disabled={isDeleting}
-                    aria-label={`Delete weight entry on ${entry.log_date}`}
-                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-zinc-200 text-zinc-500 transition-colors hover:border-red-300 hover:bg-red-50 hover:text-red-700 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-400 dark:hover:border-red-900/60 dark:hover:bg-red-950/50 dark:hover:text-red-300"
-                  >
-                    {isDeleting ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Trash2 className="h-3.5 w-3.5" />
-                    )}
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
-        )}
-      </div>
+          {toggleError && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300"
+            >
+              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span>{toggleError}</span>
+            </div>
+          )}
+
+          <div className="grid gap-4 md:grid-cols-2">
+            <div>
+              <p className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
+                Nutrition KPIs
+              </p>
+              <div className="grid grid-cols-2 gap-2">
+                {NUTRITION_KPI_TOGGLES.map((item) => {
+                  const checked = visibleMetrics?.[item.key] !== false;
+                  return (
+                    <label
+                      key={item.key}
+                      className="flex cursor-pointer items-center gap-2 text-xs text-zinc-800 dark:text-zinc-200"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={(e) =>
+                          toggleMetricMutation.mutate({
+                            key: item.key,
+                            enabled: e.target.checked,
+                          })
+                        }
+                        className="h-4 w-4 rounded-sm border-zinc-300 text-emerald-600 accent-emerald-600"
+                      />
+                      <span>{item.label}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div>
+              <p className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
+                Body Metrics
+              </p>
+              <div className="grid grid-cols-2 gap-2">
+                {BODY_METRIC_TOGGLES.map((item) => {
+                  const checked = visibleMetrics?.[item.key] !== false;
+                  return (
+                    <label
+                      key={item.key}
+                      className="flex cursor-pointer items-center gap-2 text-xs text-zinc-800 dark:text-zinc-200"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={(e) =>
+                          toggleMetricMutation.mutate({
+                            key: item.key,
+                            enabled: e.target.checked,
+                          })
+                        }
+                        className="h-4 w-4 rounded-sm border-zinc-300 text-emerald-600 accent-emerald-600"
+                      />
+                      <span>{item.label}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {activeTab === 'kpi' ? (
+        <KpiTrendsPanel days={days} visibleMetrics={visibleMetrics} />
+      ) : (
+        <div className="space-y-6">
+          {/* Log Weight Form */}
+          <form
+            onSubmit={handleAddWeight}
+            className="rounded-lg border border-zinc-200 bg-white p-4 shadow-xs dark:border-zinc-800 dark:bg-zinc-900"
+          >
+            <div className="mb-3 flex items-center gap-2">
+              <Scale className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+              <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">Log Weight</h2>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-[10rem_9rem_1fr_auto] sm:items-end">
+              <div>
+                <label htmlFor="weight-date" className={LABEL_CLASS}>
+                  Date
+                </label>
+                <input
+                  id="weight-date"
+                  type="date"
+                  required
+                  value={logDate}
+                  onChange={(e) => setLogDate(e.target.value)}
+                  className={`${INPUT_CLASS} tabular-nums`}
+                />
+              </div>
+
+              <div>
+                <label htmlFor="weight-value" className={LABEL_CLASS}>
+                  Weight ({weightUnitLabel})
+                </label>
+                <input
+                  id="weight-value"
+                  type="number"
+                  step="0.1"
+                  min="0"
+                  required
+                  value={weightInput}
+                  onChange={(e) => setWeightInput(e.target.value)}
+                  placeholder={unitSystem === 'imperial' ? 'e.g., 175.4' : 'e.g., 79.5'}
+                  className={`${INPUT_CLASS} tabular-nums`}
+                />
+              </div>
+
+              <div>
+                <label htmlFor="weight-note" className={LABEL_CLASS}>
+                  Note (optional)
+                </label>
+                <input
+                  id="weight-note"
+                  type="text"
+                  value={note}
+                  onChange={(e) => setNote(e.target.value)}
+                  placeholder="e.g., Morning weigh-in"
+                  className={INPUT_CLASS}
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={addWeightMutation.isPending}
+                className="inline-flex h-[38px] items-center justify-center gap-1.5 rounded-md bg-emerald-600 px-4 text-sm font-medium text-white transition-colors hover:bg-emerald-700 disabled:opacity-60"
+              >
+                {addWeightMutation.isPending ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Plus className="h-4 w-4" />
+                )}
+                <span>Save</span>
+              </button>
+            </div>
+
+            {formError && (
+              <div
+                role="alert"
+                className="mt-3 flex items-start gap-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300"
+              >
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>{formError}</span>
+              </div>
+            )}
+          </form>
+
+          {/* Body Metrics Panel */}
+          <BodyMetricsPanel
+            profile={bodyProfile}
+            unitSystem={unitSystem}
+            onCustomize={() => setCustomizeOpen(true)}
+          />
+
+          {/* Weight Chart */}
+          <div className="rounded-lg border border-zinc-200 bg-white p-4 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                Weight ({weightUnitLabel}) — Last {days} Days
+              </h2>
+              <div className="flex flex-wrap items-center gap-4 text-xs text-zinc-500 dark:text-zinc-400">
+                <span className="flex items-center gap-1.5">
+                  <span className="h-2 w-2 rounded-full bg-zinc-500 dark:bg-zinc-400" />
+                  Entry
+                </span>
+                <span className="flex items-center gap-1.5">
+                  <span className="h-0.5 w-4 bg-emerald-500" />
+                  7d Avg
+                </span>
+                {goalWeightDisplay !== null && (
+                  <span className="flex items-center gap-1.5 tabular-nums">
+                    <span className="h-0.5 w-4 border-t-2 border-dashed border-amber-500" />
+                    Goal ({goalWeightDisplay.toFixed(1)} {weightUnitLabel})
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {weightQuery.isPending ? (
+              <div className="flex h-[280px] items-center justify-center text-sm text-zinc-500">
+                <Loader2 className="mr-2 h-4 w-4 animate-spin text-emerald-600" />
+                <span>Loading weight history…</span>
+              </div>
+            ) : weightChartData.length === 0 ? (
+              <div className="flex h-[280px] items-center justify-center text-sm text-zinc-500 dark:text-zinc-400">
+                No weight entries recorded in this period.
+              </div>
+            ) : (
+              <ResponsiveContainer width="100%" height={280}>
+                <ComposedChart
+                  data={weightChartData}
+                  margin={{ top: 8, right: 16, bottom: 8, left: 0 }}
+                >
+                  <CartesianGrid strokeDasharray="3 3" stroke="rgba(113,113,122,0.22)" />
+                  <XAxis
+                    dataKey="label"
+                    tick={{ fontSize: 11, fill: '#71717a' }}
+                    axisLine={{ stroke: 'rgba(113,113,122,0.3)' }}
+                    tickLine={false}
+                  />
+                  <YAxis
+                    domain={['auto', 'auto']}
+                    tick={{ fontSize: 11, fill: '#71717a' }}
+                    axisLine={{ stroke: 'rgba(113,113,122,0.3)' }}
+                    tickLine={false}
+                    width={46}
+                  />
+                  <Tooltip
+                    contentStyle={{
+                      backgroundColor: '#18181b',
+                      borderColor: '#3f3f46',
+                      borderRadius: '0.5rem',
+                      color: '#f4f4f5',
+                      fontSize: '12px',
+                    }}
+                    formatter={(value, name) => {
+                      const num = typeof value === 'number' ? value : Number(value);
+                      const display = Number.isFinite(num)
+                        ? `${num.toFixed(1)} ${weightUnitLabel}`
+                        : String(value ?? '');
+                      const label = name === 'avg7d' ? '7d Moving Avg' : 'Weight';
+                      return [display, label];
+                    }}
+                  />
+                  {goalWeightDisplay !== null && (
+                    <ReferenceLine
+                      y={goalWeightDisplay}
+                      stroke="#f59e0b"
+                      strokeDasharray="4 4"
+                      strokeWidth={1.5}
+                    />
+                  )}
+                  <Line
+                    type="monotone"
+                    dataKey="avg7d"
+                    stroke="#10b981"
+                    strokeWidth={2.5}
+                    dot={false}
+                    connectNulls
+                    isAnimationActive={false}
+                  />
+                  <Scatter dataKey="actual" fill="#71717a" isAnimationActive={false} />
+                </ComposedChart>
+              </ResponsiveContainer>
+            )}
+          </div>
+
+          {/* Recent Weight Entries */}
+          <div className="rounded-lg border border-zinc-200 bg-white shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
+            <div className="border-b border-zinc-200 px-4 py-3 dark:border-zinc-800">
+              <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                Recent Weight Entries
+              </h2>
+            </div>
+
+            {sortedEntries.length === 0 ? (
+              <p className="p-4 text-sm text-zinc-500 dark:text-zinc-400">No entries yet.</p>
+            ) : (
+              <ul className="divide-y divide-zinc-200 dark:divide-zinc-800">
+                {sortedEntries.map((entry) => {
+                  const isDeleting =
+                    deleteWeightMutation.isPending && deleteWeightMutation.variables === entry.id;
+                  return (
+                    <li
+                      key={entry.id}
+                      className="flex items-center justify-between gap-3 px-4 py-3 text-sm"
+                    >
+                      <div className="min-w-0">
+                        <p className="font-medium tabular-nums text-zinc-900 dark:text-zinc-100">
+                          {formatWeight(entry.weight_kg, unitSystem)}
+                          <span className="ml-2 text-xs font-normal text-zinc-500 dark:text-zinc-400">
+                            {entry.log_date}
+                          </span>
+                        </p>
+                        {entry.note && (
+                          <p className="truncate text-xs text-zinc-500 dark:text-zinc-400">
+                            {entry.note}
+                          </p>
+                        )}
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => deleteWeightMutation.mutate(entry.id)}
+                        disabled={isDeleting}
+                        aria-label={`Delete weight entry on ${entry.log_date}`}
+                        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-zinc-200 text-zinc-500 transition-colors hover:border-red-300 hover:bg-red-50 hover:text-red-700 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-400 dark:hover:border-red-900/60 dark:hover:bg-red-950/50 dark:hover:text-red-300"
+                      >
+                        {isDeleting ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Trash2 className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

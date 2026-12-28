@@ -1253,3 +1253,204 @@ def test_recipe_categories_tags_filtering_fts_and_image_urls(
 
     diary_resp = client.get(f"/api/logs?date={today}").json()
     assert diary_resp["meals"]["dinner"][0]["image_url"] == image_url
+
+
+def test_nutrition_stats_empty_adherence_streaks_trends_and_isolation(
+    client: TestClient, db_session: Session
+) -> None:
+    # Register Alice
+    r_a = client.post(
+        "/api/auth/register",
+        json={"email": "alice_stats@example.com", "display_name": "Alice", "password": "password123"},
+    )
+    assert r_a.status_code == 201
+
+    # 1. Empty range returns zeros cleanly.
+    empty = client.get("/api/logs/stats?days=14")
+    assert empty.status_code == 200, empty.text
+    e = empty.json()
+    assert e["days"] == 14
+    assert e["logged_days"] == 0
+    assert e["logging_streak_days"] == 0
+    assert e["longest_streak_days"] == 0
+    assert e["overall_adherence_pct"] == pytest.approx(0.0)
+    assert e["daily"] == []
+    assert e["micronutrient_averages"] == []
+    assert len(e["kpis"]) == 7
+    assert all(k["trend_pct"] is None and k["days_met"] == 0 for k in e["kpis"])
+
+    # Seed nutrients for micronutrient averages.
+    iron = Nutrient(
+        key="iron", name="Iron", unit="mg", category="mineral", usda_nutrient_id=1089, fda_daily_value=18.0
+    )
+    vit_c = Nutrient(
+        key="vitamin_c", name="Vitamin C", unit="mg", category="vitamin", usda_nutrient_id=1162, fda_daily_value=90.0
+    )
+    sa = Nutrient(
+        key="sugar_alcohols", name="Sugar Alcohols", unit="g", category="other", usda_nutrient_id=1086
+    )
+    db_session.add_all([iron, vit_c, sa])
+    db_session.commit()
+
+    today = date.today()
+    d_minus_6 = today - timedelta(days=6)
+    d_minus_5 = today - timedelta(days=5)
+    d_minus_4 = today - timedelta(days=4)
+    # gap at d_minus_3 -> longest run is 3 (d-6, d-5, d-4)
+    d_minus_2 = today - timedelta(days=2)
+    d_minus_1 = today - timedelta(days=1)
+    # today has NO logs -> logging_streak_days counts ending at yesterday = 2
+
+    # Historical goals:
+    # From d-6: strict carbs 40g, protein 100g, calories 2000, fat 60, fiber 20, sugar 30, sodium 2000
+    assert (
+        client.put(
+            "/api/goals",
+            json={
+                "effective_from": d_minus_6.isoformat(),
+                "calories_kcal": 2000,
+                "protein_g": 100,
+                "carbs_g": 40,
+                "fat_g": 60,
+                "fiber_g": 20,
+                "sugar_g": 30,
+                "sodium_mg": 2000,
+                "carb_mode": "net",
+                "exclude_fiber": True,
+                "exclude_sugar_alcohols": True,
+                "exclude_allulose": True,
+                "exclude_fructose": False,
+            },
+        ).status_code
+        == 200
+    )
+    # From d-2: protein goal raised to 150g, calories 1800
+    assert (
+        client.put(
+            "/api/goals",
+            json={
+                "effective_from": d_minus_2.isoformat(),
+                "calories_kcal": 1800,
+                "protein_g": 150,
+                "carbs_g": 40,
+                "fat_g": 60,
+                "fiber_g": 20,
+                "sugar_g": 30,
+                "sodium_mg": 2000,
+            },
+        ).status_code
+        == 200
+    )
+
+    def _log_day(d: date, *, kcal: float, pro: float, carbs: float, fat: float, fib: float, sug: float, sod: float, sa_g: float = 0.0, iron_mg: float = 0.0, vit_c_mg: float = 0.0) -> None:
+        food = _create_global_food(
+            db_session,
+            name=f"Meal {d.isoformat()}",
+            basis_unit="serving",
+            basis_amount=1.0,
+            calories_kcal=kcal,
+            protein_g=pro,
+            carbs_g=carbs,
+            fat_g=fat,
+            fiber_g=fib,
+            sodium_mg=sod,
+            nutrients={iron: iron_mg, vit_c: vit_c_mg, sa: sa_g},
+        )
+        food.sugar_g = sug
+        db_session.commit()
+        resp = client.post(
+            "/api/logs",
+            json={
+                "log_date": d.isoformat(),
+                "meal_slot": "lunch",
+                "food_id": food.id,
+                "quantity": 1,
+                "unit_type": "serving",
+            },
+        )
+        assert resp.status_code == 201, resp.text
+
+    # 5 logged days (d-6, d-5, d-4, d-2, d-1). First half: 2 days; second half: 3 days.
+    # Day 1 (d-6): hits everything under old goal (2000 kcal, 100 P). Net carbs = 60 - 20 - 10 = 30 <= 42.
+    _log_day(d_minus_6, kcal=1900, pro=100, carbs=60, fat=50, fib=20, sug=20, sod=1500, sa_g=10, iron_mg=18, vit_c_mg=45)
+    # Day 2 (d-5): fails protein (80 < 90), fails calories (2200 > 2100), fails sugar (40 > 30), fails sodium (2500 > 2000), fails fat (70 > 63), fails fiber (10 < 18), fails net carbs (55 - 10 = 45 > 42).
+    _log_day(d_minus_5, kcal=2200, pro=80, carbs=55, fat=70, fib=10, sug=40, sod=2500, sa_g=0, iron_mg=9, vit_c_mg=45)
+    # Day 3 (d-4): hits all under old goal.
+    _log_day(d_minus_4, kcal=1950, pro=100, carbs=50, fat=55, fib=22, sug=25, sod=1800, sa_g=5, iron_mg=18, vit_c_mg=90)
+    # Day 4 (d-2): under NEW goal (1800 kcal, 150 P) -> pro 120 < 135 (FAIL), kcal 1750 (PASS), others PASS.
+    _log_day(d_minus_2, kcal=1750, pro=120, carbs=50, fat=55, fib=22, sug=25, sod=1800, sa_g=0, iron_mg=18, vit_c_mg=90)
+    # Day 5 (d-1): under NEW goal (1800 kcal, 150 P) -> pro 150 (PASS), kcal 1800 (PASS), others PASS.
+    _log_day(d_minus_1, kcal=1800, pro=150, carbs=50, fat=55, fib=22, sug=25, sod=1800, sa_g=0, iron_mg=18, vit_c_mg=90)
+
+    stats_resp = client.get("/api/logs/stats?days=14")
+    assert stats_resp.status_code == 200, stats_resp.text
+    s = stats_resp.json()
+
+    assert s["logged_days"] == 5
+    assert s["carb_mode"] == "net"
+    assert s["logging_streak_days"] == 2  # yesterday & d-2
+    assert s["longest_streak_days"] == 3  # d-6, d-5, d-4
+
+    daily_by_date = {p["date"]: p for p in s["daily"]}
+    d1 = daily_by_date[d_minus_6.isoformat()]
+    assert d1["goal_calories_kcal"] == pytest.approx(2000.0)
+    assert d1["goal_protein_g"] == pytest.approx(100.0)
+    assert d1["goals_met_count"] == 7
+    assert d1["overall_score_pct"] == pytest.approx(100.0)
+    assert d1["net_carbs_g"] == pytest.approx(30.0)
+
+    d2 = daily_by_date[d_minus_5.isoformat()]
+    assert d2["goals_met_count"] == 0
+    assert d2["met_calories"] is False
+    assert d2["met_protein"] is False
+    assert d2["met_carbs"] is False
+    assert d2["met_fat"] is False
+    assert d2["met_fiber"] is False
+    assert d2["met_sugar"] is False
+    assert d2["met_sodium"] is False
+
+    d4 = daily_by_date[d_minus_2.isoformat()]
+    assert d4["goal_calories_kcal"] == pytest.approx(1800.0)
+    assert d4["goal_protein_g"] == pytest.approx(150.0)
+    assert d4["met_protein"] is False  # 120 < 0.9 * 150
+    assert d4["met_calories"] is True  # 1750 in [1530, 1890]
+
+    d5 = daily_by_date[d_minus_1.isoformat()]
+    assert d5["goals_met_count"] == 7
+
+    kpis = {k["key"]: k for k in s["kpis"]}
+    assert kpis["carbs"]["label"] == "Net Carbs"
+    assert kpis["protein"]["days_met"] == 3  # d1, d3, d5
+    assert kpis["protein"]["current_streak"] == 1  # only d5
+    assert kpis["calories"]["days_met"] == 4  # d1, d3, d4, d5
+    assert kpis["calories"]["current_streak"] == 3  # d3, d4, d5
+
+    # Protein trend: 1st half (d1, d2) avg = 90; 2nd half (d3, d4, d5) avg = 123.333... -> +37.0%
+    assert kpis["protein"]["trend_pct"] == pytest.approx(37.0, abs=0.1)
+
+    # Micronutrient averages:
+    # Iron: (18 + 9 + 18 + 18 + 18) / 5 = 16.2 mg (90.0% DV), 4 days >= 14.4
+    # Vitamin C: (45 + 45 + 90 + 90 + 90) / 5 = 72.0 mg (80.0% DV), 3 days >= 72
+    micros = s["micronutrient_averages"]
+    assert [m["key"] for m in micros] == ["vitamin_c", "iron"]  # sorted asc by avg_percent_dv
+    assert micros[0]["avg_daily_amount"] == pytest.approx(72.0)
+    assert micros[0]["avg_percent_dv"] == pytest.approx(80.0)
+    assert micros[0]["days_hit_80pct"] == 3
+    assert micros[1]["avg_daily_amount"] == pytest.approx(16.2)
+    assert micros[1]["avg_percent_dv"] == pytest.approx(90.0)
+    assert micros[1]["days_hit_80pct"] == 4
+
+    # Summary includes sugar_g and sodium_mg.
+    summary = client.get("/api/logs/summary?days=14").json()
+    assert summary[0]["sugar_g"] == pytest.approx(20.0)
+    assert summary[0]["sodium_mg"] == pytest.approx(1500.0)
+
+    # Multi-user isolation: Bob sees zero logged days.
+    r_b = client.post(
+        "/api/auth/register",
+        json={"email": "bob_stats@example.com", "display_name": "Bob", "password": "password123"},
+    )
+    assert r_b.status_code == 201
+    bob_stats = client.get("/api/logs/stats?days=14").json()
+    assert bob_stats["logged_days"] == 0
+    assert bob_stats["daily"] == []

@@ -334,6 +334,8 @@ export interface DailySummaryPoint {
   net_carbs_g: number;
   fat_g: number;
   fiber_g: number;
+  sugar_g?: number;
+  sodium_mg?: number;
   entry_count: number;
 }
 
@@ -497,4 +499,129 @@ export interface AiMealSuggestionsOut {
   date: string;
   focus: SuggestionFocus;
   ideas: AiMealIdea[];
+}
+
+export type KpiDirection = 'range' | 'minimum' | 'limit';
+export type KpiKey = 'calories' | 'protein' | 'carbs' | 'fat' | 'fiber' | 'sugar' | 'sodium';
+
+export interface KpiMetricSummary {
+  key: KpiKey;
+  label: string;
+  unit: 'kcal' | 'g' | 'mg';
+  direction: KpiDirection;
+  daily_average: number;
+  goal: number;
+  days_met: number;
+  logged_days: number;
+  adherence_pct: number;
+  current_streak: number;
+  trend_pct: number | null;
+}
+
+export interface DailyKpiPoint {
+  date: string;
+  entry_count: number;
+  calories_kcal: number;
+  protein_g: number;
+  carbs_g: number;
+  net_carbs_g: number;
+  fat_g: number;
+  fiber_g: number;
+  sugar_g: number;
+  added_sugar_g: number;
+  saturated_fat_g: number;
+  sodium_mg: number;
+  goal_calories_kcal: number;
+  goal_protein_g: number;
+  goal_carbs_g: number;
+  goal_fat_g: number;
+  goal_fiber_g: number;
+  goal_sugar_g: number;
+  goal_sodium_mg: number;
+  met_calories: boolean;
+  met_protein: boolean;
+  met_carbs: boolean;
+  met_fat: boolean;
+  met_fiber: boolean;
+  met_sugar: boolean;
+  met_sodium: boolean;
+  goals_met_count: number;
+  overall_score_pct: number;
+}
+
+export interface MicroTrendItem {
+  key: string;
+  name: string;
+  unit: string;
+  category: string;
+  avg_daily_amount: number;
+  fda_daily_value: number | null;
+  avg_percent_dv: number | null;
+  days_hit_80pct: number;
+  logged_days: number;
+}
+
+export interface NutritionStatsOut {
+  days: number;
+  start_date: string;
+  end_date: string;
+  logged_days: number;
+  logging_streak_days: number;
+  longest_streak_days: number;
+  overall_adherence_pct: number;
+  carb_mode: CarbMode;
+  goals: UserGoals;
+  kpis: KpiMetricSummary[];
+  daily: DailyKpiPoint[];
+  micronutrient_averages: MicroTrendItem[];
+}
+
+export type SexOption = 'male' | 'female' | 'unspecified';
+
+export type ActivityLevel = 'sedentary' | 'light' | 'moderate' | 'active' | 'very_active';
+
+export type VisibleMetricsMap = Record<string, boolean>;
+
+export interface ComputedBodyMetrics {
+  latest_weight_kg: number | null;
+  latest_weight_date: string | null;
+  bmi: number | null;
+  bmi_category: string | null;
+  bmr_kcal: number | null;
+  bmr_note: string | null;
+  tdee_kcal: number | null;
+  calorie_goal_vs_tdee: number | null;
+  goal_weight_delta_kg: number | null;
+  waist_to_height_ratio: number | null;
+  whtr_category: string | null;
+  body_fat_pct: number | null;
+  lean_mass_kg: number | null;
+  protein_goal_g_per_kg: number | null;
+  protein_goal_g_per_lb: number | null;
+}
+
+export interface BodyProfileOut {
+  height_cm: number | null;
+  birth_year: number | null;
+  sex: SexOption;
+  activity_level: ActivityLevel;
+  goal_weight_kg: number | null;
+  waist_cm: number | null;
+  neck_cm: number | null;
+  hip_cm: number | null;
+  visible_metrics: VisibleMetricsMap;
+  updated_at: string;
+  computed: ComputedBodyMetrics;
+}
+
+export interface BodyProfileUpdateInput {
+  height_cm?: number | null;
+  birth_year?: number | null;
+  sex?: SexOption;
+  activity_level?: ActivityLevel;
+  goal_weight_kg?: number | null;
+  waist_cm?: number | null;
+  neck_cm?: number | null;
+  hip_cm?: number | null;
+  visible_metrics?: VisibleMetricsMap | null;
 }

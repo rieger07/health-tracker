@@ -8,6 +8,8 @@ import {
   KeyRound,
   Loader2,
   LogOut,
+  RefreshCw,
+  Ruler,
   Save,
   ShieldCheck,
   Sparkles,
@@ -17,17 +19,26 @@ import {
 import {
   ApiError,
   changePassword,
+  fetchBodyProfile,
   fetchGoals,
   fetchSharing,
   fetchUsdaImportStatus,
   startUsdaImport,
+  updateBodyProfile,
   updateGoals,
   updateProfile,
   updateSharing,
 } from '../api/client';
-import type { CarbMode, UserGoals } from '../api/types';
+import type {
+  ActivityLevel,
+  BodyProfileUpdateInput,
+  CarbMode,
+  SexOption,
+  UserGoals,
+  VisibleMetricsMap,
+} from '../api/types';
 import { useAuth } from '../context/AuthContext';
-import { netCarbsFormulaText } from '../utils/units';
+import { KG_TO_LB, netCarbsFormulaText } from '../utils/units';
 
 function getErrorMessage(err: unknown, fallback: string): string {
   if (err instanceof ApiError) return err.detail;
@@ -39,6 +50,63 @@ const INPUT_CLASS =
   'w-full rounded-md border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 placeholder:text-zinc-400 focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/20 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100 dark:placeholder:text-zinc-600 dark:focus:border-emerald-500';
 const LABEL_CLASS =
   'mb-1 block text-xs font-medium uppercase tracking-wide text-zinc-600 dark:text-zinc-400';
+
+const CM_PER_IN = 2.54;
+
+const ACTIVITY_LEVEL_OPTIONS: Array<{ value: ActivityLevel; label: string }> = [
+  { value: 'sedentary', label: 'Sedentary (little or no exercise)' },
+  { value: 'light', label: 'Lightly active (1–3 days/week)' },
+  { value: 'moderate', label: 'Moderately active (3–5 days/week)' },
+  { value: 'active', label: 'Active (6–7 days/week)' },
+  { value: 'very_active', label: 'Very active (hard training / physical job)' },
+];
+
+const BODY_METRIC_TOGGLES: Array<{ key: string; label: string }> = [
+  { key: 'bmi', label: 'BMI' },
+  { key: 'bmr', label: 'BMR' },
+  { key: 'tdee', label: 'TDEE' },
+  { key: 'goal_weight', label: 'Goal Weight' },
+  { key: 'whtr', label: 'Waist-to-Height' },
+  { key: 'body_fat', label: 'Body Fat %' },
+  { key: 'protein_per_weight', label: 'Protein / Weight' },
+];
+
+const NUTRITION_KPI_TOGGLES: Array<{ key: string; label: string }> = [
+  { key: 'calories', label: 'Calories' },
+  { key: 'protein', label: 'Protein' },
+  { key: 'carbs', label: 'Carbs / Net Carbs' },
+  { key: 'fat', label: 'Fat' },
+  { key: 'fiber', label: 'Fiber' },
+  { key: 'sugar', label: 'Sugar' },
+  { key: 'sodium', label: 'Sodium' },
+];
+
+function fmtOpt(val: number | null | undefined, decimals = 1): string {
+  if (val === null || val === undefined || !Number.isFinite(val)) return '';
+  return val.toFixed(decimals).replace(/\.0$/, '');
+}
+
+function cmToInches(cm: number): number {
+  return cm / CM_PER_IN;
+}
+
+function cmToFtIn(cm: number): { ft: string; inches: string } {
+  const totalIn = cmToInches(cm);
+  const ft = Math.floor(totalIn / 12);
+  const rem = Number((totalIn - ft * 12).toFixed(1));
+  if (rem >= 12) {
+    return { ft: String(ft + 1), inches: '0' };
+  }
+  return { ft: String(ft), inches: String(rem).replace(/\.0$/, '') };
+}
+
+function parseOptionalPositive(raw: string): number | null | 'invalid' {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed <= 0) return 'invalid';
+  return parsed;
+}
 
 interface GoalDraft {
   calories_kcal: string;
@@ -231,6 +299,192 @@ export function SettingsPage() {
     }
   };
 
+  // Body Profile state
+  const activeUnitSystem: 'metric' | 'imperial' = user?.unit_system ?? 'imperial';
+  const bodyProfileQuery = useQuery({
+    queryKey: ['body-profile'],
+    queryFn: fetchBodyProfile,
+  });
+
+  const [heightCm, setHeightCm] = useState('');
+  const [heightFt, setHeightFt] = useState('');
+  const [heightIn, setHeightIn] = useState('');
+  const [birthYear, setBirthYear] = useState('');
+  const [sex, setSex] = useState<SexOption>('unspecified');
+  const [activityLevel, setActivityLevel] = useState<ActivityLevel>('moderate');
+  const [goalWeightInput, setGoalWeightInput] = useState('');
+  const [waistInput, setWaistInput] = useState('');
+  const [neckInput, setNeckInput] = useState('');
+  const [hipInput, setHipInput] = useState('');
+  const [visibleMetricsDraft, setVisibleMetricsDraft] = useState<VisibleMetricsMap>({});
+  const [bodyMsg, setBodyMsg] = useState<string | null>(null);
+  const [bodyErr, setBodyErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    const bp = bodyProfileQuery.data;
+    if (!bp) return;
+
+    if (bp.height_cm !== null && bp.height_cm !== undefined) {
+      if (activeUnitSystem === 'imperial') {
+        const parts = cmToFtIn(bp.height_cm);
+        setHeightFt(parts.ft);
+        setHeightIn(parts.inches);
+        setHeightCm('');
+      } else {
+        setHeightCm(fmtOpt(bp.height_cm, 1));
+        setHeightFt('');
+        setHeightIn('');
+      }
+    } else {
+      setHeightCm('');
+      setHeightFt('');
+      setHeightIn('');
+    }
+
+    setBirthYear(bp.birth_year !== null && bp.birth_year !== undefined ? String(bp.birth_year) : '');
+    setSex(bp.sex);
+    setActivityLevel(bp.activity_level);
+    setGoalWeightInput(
+      bp.goal_weight_kg !== null && bp.goal_weight_kg !== undefined
+        ? fmtOpt(
+            activeUnitSystem === 'imperial' ? bp.goal_weight_kg * KG_TO_LB : bp.goal_weight_kg,
+            1,
+          )
+        : '',
+    );
+    setWaistInput(
+      bp.waist_cm !== null && bp.waist_cm !== undefined
+        ? fmtOpt(activeUnitSystem === 'imperial' ? cmToInches(bp.waist_cm) : bp.waist_cm, 1)
+        : '',
+    );
+    setNeckInput(
+      bp.neck_cm !== null && bp.neck_cm !== undefined
+        ? fmtOpt(activeUnitSystem === 'imperial' ? cmToInches(bp.neck_cm) : bp.neck_cm, 1)
+        : '',
+    );
+    setHipInput(
+      bp.hip_cm !== null && bp.hip_cm !== undefined
+        ? fmtOpt(activeUnitSystem === 'imperial' ? cmToInches(bp.hip_cm) : bp.hip_cm, 1)
+        : '',
+    );
+    setVisibleMetricsDraft(bp.visible_metrics ?? {});
+  }, [bodyProfileQuery.data, activeUnitSystem]);
+
+  const bodyProfileMutation = useMutation({
+    mutationFn: updateBodyProfile,
+    onSuccess: (updated) => {
+      queryClient.setQueryData(['body-profile'], updated);
+      void queryClient.invalidateQueries({ queryKey: ['body-profile'] });
+      setBodyErr(null);
+      setBodyMsg('Body profile saved.');
+    },
+    onError: (err) => {
+      setBodyMsg(null);
+      setBodyErr(getErrorMessage(err, 'Failed to save body profile.'));
+    },
+  });
+
+  const handleSaveBodyProfile = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    setBodyMsg(null);
+    setBodyErr(null);
+
+    let heightCmVal: number | null = null;
+    if (activeUnitSystem === 'imperial') {
+      const ftTrim = heightFt.trim();
+      const inTrim = heightIn.trim();
+      if (ftTrim || inTrim) {
+        const ft = ftTrim ? Number(ftTrim) : 0;
+        const inches = inTrim ? Number(inTrim) : 0;
+        if (!Number.isFinite(ft) || !Number.isFinite(inches) || ft < 0 || inches < 0) {
+          setBodyErr('Enter valid feet and inches for height.');
+          return;
+        }
+        const totalCm = (ft * 12 + inches) * CM_PER_IN;
+        if (totalCm < 50 || totalCm > 300) {
+          setBodyErr('Height must be between 50 cm and 300 cm.');
+          return;
+        }
+        heightCmVal = Number(totalCm.toFixed(2));
+      }
+    } else {
+      const parsed = parseOptionalPositive(heightCm);
+      if (parsed === 'invalid' || (parsed !== null && (parsed < 50 || parsed > 300))) {
+        setBodyErr('Height must be between 50 cm and 300 cm.');
+        return;
+      }
+      heightCmVal = parsed === null ? null : Number(parsed.toFixed(2));
+    }
+
+    let birthYearVal: number | null = null;
+    if (birthYear.trim()) {
+      const parsed = Number(birthYear.trim());
+      if (!Number.isInteger(parsed) || parsed < 1900 || parsed > 2025) {
+        setBodyErr('Birth year must be a whole year between 1900 and 2025.');
+        return;
+      }
+      birthYearVal = parsed;
+    }
+
+    const goalWeightParsed = parseOptionalPositive(goalWeightInput);
+    if (goalWeightParsed === 'invalid') {
+      setBodyErr('Goal weight must be a positive number.');
+      return;
+    }
+    const goalWeightKgVal =
+      goalWeightParsed === null
+        ? null
+        : Number(
+            (activeUnitSystem === 'imperial'
+              ? goalWeightParsed / KG_TO_LB
+              : goalWeightParsed
+            ).toFixed(2),
+          );
+    if (goalWeightKgVal !== null && (goalWeightKgVal < 20 || goalWeightKgVal > 500)) {
+      setBodyErr('Goal weight must be between 20 kg and 500 kg.');
+      return;
+    }
+
+    const convertMeasure = (raw: string, label: string, minCm: number, maxCm: number) => {
+      const parsed = parseOptionalPositive(raw);
+      if (parsed === 'invalid') {
+        throw new Error(`${label} must be a positive number.`);
+      }
+      if (parsed === null) return null;
+      const cm = activeUnitSystem === 'imperial' ? parsed * CM_PER_IN : parsed;
+      if (cm < minCm || cm > maxCm) {
+        throw new Error(`${label} must be between ${minCm} cm and ${maxCm} cm.`);
+      }
+      return Number(cm.toFixed(2));
+    };
+
+    let waistCmVal: number | null;
+    let neckCmVal: number | null;
+    let hipCmVal: number | null;
+    try {
+      waistCmVal = convertMeasure(waistInput, 'Waist', 30, 300);
+      neckCmVal = convertMeasure(neckInput, 'Neck', 15, 100);
+      hipCmVal = convertMeasure(hipInput, 'Hip', 40, 300);
+    } catch (err) {
+      setBodyErr(err instanceof Error ? err.message : 'Invalid measurement.');
+      return;
+    }
+
+    const payload: BodyProfileUpdateInput = {
+      height_cm: heightCmVal,
+      birth_year: birthYearVal,
+      sex,
+      activity_level: activityLevel,
+      goal_weight_kg: goalWeightKgVal,
+      waist_cm: waistCmVal,
+      neck_cm: neckCmVal,
+      hip_cm: hipCmVal,
+      visible_metrics: visibleMetricsDraft,
+    };
+
+    bodyProfileMutation.mutate(payload);
+  };
+
   // Sharing state
   const sharingQuery = useQuery({
     queryKey: ['sharing'],
@@ -293,6 +547,28 @@ export function SettingsPage() {
 
   const usdaStatus = usdaStatusQuery.data;
   const importRunning = usdaStatus?.state === 'running';
+
+  const [refreshing, setRefreshing] = useState(false);
+
+  const handleForceRefresh = async () => {
+    setRefreshing(true);
+    try {
+      if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+        const registrations = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(registrations.map((reg) => reg.unregister()));
+      }
+      if (typeof window !== 'undefined' && 'caches' in window) {
+        const keys = await window.caches.keys();
+        await Promise.all(keys.map((key) => window.caches.delete(key)));
+      }
+    } catch {
+      // Proceed to reload even if unregister/cache deletion fails.
+    } finally {
+      if (typeof window !== 'undefined') {
+        window.location.reload();
+      }
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -692,6 +968,289 @@ export function SettingsPage() {
         </div>
       </form>
 
+      {/* Body Profile & Measurements */}
+      <form
+        id="body-profile"
+        onSubmit={handleSaveBodyProfile}
+        className="scroll-mt-6 space-y-4 rounded-lg border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900"
+      >
+        <div className="border-b border-zinc-200 pb-3 dark:border-zinc-800">
+          <div className="flex items-center gap-2">
+            <Ruler className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+            <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">
+              Body Profile &amp; Measurements
+            </h2>
+          </div>
+          <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+            Powers BMI, BMR, TDEE, Waist-to-Height Ratio, US Navy Body Fat %, and goal weight line
+            on the Stats page. Clear any optional measurement to remove it.
+          </p>
+        </div>
+
+        {bodyErr && (
+          <div
+            role="alert"
+            className="flex items-start gap-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300"
+          >
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+            <span>{bodyErr}</span>
+          </div>
+        )}
+        {bodyMsg && (
+          <div
+            role="status"
+            className="flex items-center gap-2 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/50 dark:text-emerald-300"
+          >
+            <CheckCircle2 className="h-4 w-4 shrink-0" />
+            <span>{bodyMsg}</span>
+          </div>
+        )}
+
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          {activeUnitSystem === 'imperial' ? (
+            <div>
+              <span className={LABEL_CLASS}>Height (ft / in)</span>
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  type="number"
+                  step="1"
+                  min="0"
+                  aria-label="Height feet"
+                  value={heightFt}
+                  onChange={(e) => setHeightFt(e.target.value)}
+                  placeholder="ft"
+                  className={`${INPUT_CLASS} tabular-nums`}
+                />
+                <input
+                  type="number"
+                  step="0.5"
+                  min="0"
+                  aria-label="Height inches"
+                  value={heightIn}
+                  onChange={(e) => setHeightIn(e.target.value)}
+                  placeholder="in"
+                  className={`${INPUT_CLASS} tabular-nums`}
+                />
+              </div>
+            </div>
+          ) : (
+            <div>
+              <label htmlFor="body-height-cm" className={LABEL_CLASS}>
+                Height (cm)
+              </label>
+              <input
+                id="body-height-cm"
+                type="number"
+                step="0.5"
+                min="50"
+                max="300"
+                value={heightCm}
+                onChange={(e) => setHeightCm(e.target.value)}
+                placeholder="e.g., 178"
+                className={`${INPUT_CLASS} tabular-nums`}
+              />
+            </div>
+          )}
+
+          <div>
+            <label htmlFor="body-birth-year" className={LABEL_CLASS}>
+              Birth Year
+            </label>
+            <input
+              id="body-birth-year"
+              type="number"
+              step="1"
+              min="1900"
+              max="2025"
+              value={birthYear}
+              onChange={(e) => setBirthYear(e.target.value)}
+              placeholder="e.g., 1990"
+              className={`${INPUT_CLASS} tabular-nums`}
+            />
+          </div>
+
+          <div>
+            <label htmlFor="body-sex" className={LABEL_CLASS}>
+              Sex
+            </label>
+            <select
+              id="body-sex"
+              value={sex}
+              onChange={(e) => setSex(e.target.value as SexOption)}
+              className={INPUT_CLASS}
+            >
+              <option value="unspecified">Unspecified</option>
+              <option value="female">Female</option>
+              <option value="male">Male</option>
+            </select>
+          </div>
+
+          <div>
+            <label htmlFor="body-goal-weight" className={LABEL_CLASS}>
+              Goal Weight ({activeUnitSystem === 'imperial' ? 'lb' : 'kg'})
+            </label>
+            <input
+              id="body-goal-weight"
+              type="number"
+              step="0.1"
+              min="0"
+              value={goalWeightInput}
+              onChange={(e) => setGoalWeightInput(e.target.value)}
+              placeholder={activeUnitSystem === 'imperial' ? 'e.g., 170' : 'e.g., 77'}
+              className={`${INPUT_CLASS} tabular-nums`}
+            />
+          </div>
+
+          <div className="sm:col-span-2 lg:col-span-4">
+            <label htmlFor="body-activity" className={LABEL_CLASS}>
+              Activity Level
+            </label>
+            <select
+              id="body-activity"
+              value={activityLevel}
+              onChange={(e) => setActivityLevel(e.target.value as ActivityLevel)}
+              className={INPUT_CLASS}
+            >
+              {ACTIVITY_LEVEL_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        {/* Optional Tape Measurements */}
+        <div className="space-y-2 border-t border-zinc-200 pt-4 dark:border-zinc-800">
+          <h3 className="text-xs font-semibold uppercase tracking-wide text-zinc-700 dark:text-zinc-300">
+            Optional Tape Measurements ({activeUnitSystem === 'imperial' ? 'in' : 'cm'})
+          </h3>
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+            <div>
+              <label htmlFor="body-waist" className={LABEL_CLASS}>
+                Waist
+              </label>
+              <input
+                id="body-waist"
+                type="number"
+                step="0.1"
+                min="0"
+                value={waistInput}
+                onChange={(e) => setWaistInput(e.target.value)}
+                placeholder="Optional"
+                className={`${INPUT_CLASS} tabular-nums`}
+              />
+            </div>
+            <div>
+              <label htmlFor="body-neck" className={LABEL_CLASS}>
+                Neck
+              </label>
+              <input
+                id="body-neck"
+                type="number"
+                step="0.1"
+                min="0"
+                value={neckInput}
+                onChange={(e) => setNeckInput(e.target.value)}
+                placeholder="Optional"
+                className={`${INPUT_CLASS} tabular-nums`}
+              />
+            </div>
+            <div>
+              <label htmlFor="body-hip" className={LABEL_CLASS}>
+                Hip {sex === 'female' ? '(for BF%)' : '(optional)'}
+              </label>
+              <input
+                id="body-hip"
+                type="number"
+                step="0.1"
+                min="0"
+                value={hipInput}
+                onChange={(e) => setHipInput(e.target.value)}
+                placeholder="Optional"
+                className={`${INPUT_CLASS} tabular-nums`}
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* Visible Metrics Toggles */}
+        <div className="space-y-3 border-t border-zinc-200 pt-4 dark:border-zinc-800">
+          <h3 className="text-xs font-semibold uppercase tracking-wide text-zinc-700 dark:text-zinc-300">
+            Visible Metrics on Stats Page
+          </h3>
+          <div className="grid gap-4 md:grid-cols-2">
+            <div>
+              <p className="mb-1.5 text-[11px] font-medium uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
+                Body Metrics
+              </p>
+              <div className="grid grid-cols-2 gap-2">
+                {BODY_METRIC_TOGGLES.map((item) => (
+                  <label
+                    key={item.key}
+                    className="flex cursor-pointer items-center gap-2 text-xs text-zinc-800 dark:text-zinc-200"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={visibleMetricsDraft[item.key] !== false}
+                      onChange={(e) =>
+                        setVisibleMetricsDraft((prev) => ({
+                          ...prev,
+                          [item.key]: e.target.checked,
+                        }))
+                      }
+                      className="h-4 w-4 rounded-sm border-zinc-300 text-emerald-600 accent-emerald-600"
+                    />
+                    <span>{item.label}</span>
+                  </label>
+                ))}
+              </div>
+            </div>
+            <div>
+              <p className="mb-1.5 text-[11px] font-medium uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
+                Nutrition KPIs
+              </p>
+              <div className="grid grid-cols-2 gap-2">
+                {NUTRITION_KPI_TOGGLES.map((item) => (
+                  <label
+                    key={item.key}
+                    className="flex cursor-pointer items-center gap-2 text-xs text-zinc-800 dark:text-zinc-200"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={visibleMetricsDraft[item.key] !== false}
+                      onChange={(e) =>
+                        setVisibleMetricsDraft((prev) => ({
+                          ...prev,
+                          [item.key]: e.target.checked,
+                        }))
+                      }
+                      className="h-4 w-4 rounded-sm border-zinc-300 text-emerald-600 accent-emerald-600"
+                    />
+                    <span>{item.label}</span>
+                  </label>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex justify-end">
+          <button
+            type="submit"
+            disabled={bodyProfileMutation.isPending || bodyProfileQuery.isPending}
+            className="inline-flex items-center gap-2 rounded-md bg-emerald-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-emerald-700 disabled:opacity-60"
+          >
+            {bodyProfileMutation.isPending ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <Save className="h-4 w-4" />
+            )}
+            <span>Save Body Profile</span>
+          </button>
+        </div>
+      </form>
+
       {/* Sharing with Other Users */}
       <div className="space-y-4 rounded-lg border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
         <div className="border-b border-zinc-200 pb-3 dark:border-zinc-800">
@@ -962,20 +1521,40 @@ export function SettingsPage() {
         </div>
       )}
 
-      {/* Sign Out */}
-      <div className="flex items-center justify-between rounded-lg border border-zinc-200 bg-white p-4 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
-        <div>
-          <p className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">Session</p>
-          <p className="text-xs text-zinc-500 dark:text-zinc-400">Sign out on this device.</p>
+      {/* App & Session */}
+      <div className="divide-y divide-zinc-200 rounded-lg border border-zinc-200 bg-white shadow-xs dark:divide-zinc-800 dark:border-zinc-800 dark:bg-zinc-900">
+        <div className="flex flex-wrap items-center justify-between gap-3 p-4">
+          <div>
+            <p className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">Refresh App</p>
+            <p className="text-xs text-zinc-500 dark:text-zinc-400">
+              Clear cached app files and load the latest version.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleForceRefresh()}
+            disabled={refreshing}
+            className="inline-flex items-center gap-2 rounded-md border border-zinc-300 bg-white px-4 py-2 text-sm font-medium text-zinc-700 transition-colors hover:bg-zinc-50 disabled:cursor-not-allowed disabled:opacity-60 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-200 dark:hover:bg-zinc-800"
+          >
+            <RefreshCw className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} />
+            <span>{refreshing ? 'Refreshing…' : 'Refresh App'}</span>
+          </button>
         </div>
-        <button
-          type="button"
-          onClick={() => void logout()}
-          className="inline-flex items-center gap-2 rounded-md border border-red-300 bg-white px-4 py-2 text-sm font-medium text-red-700 transition-colors hover:bg-red-50 dark:border-red-900/60 dark:bg-zinc-950 dark:text-red-300 dark:hover:bg-red-950/50"
-        >
-          <LogOut className="h-4 w-4" />
-          <span>Sign Out</span>
-        </button>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 p-4">
+          <div>
+            <p className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">Session</p>
+            <p className="text-xs text-zinc-500 dark:text-zinc-400">Sign out on this device.</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => void logout()}
+            className="inline-flex items-center gap-2 rounded-md border border-red-300 bg-white px-4 py-2 text-sm font-medium text-red-700 transition-colors hover:bg-red-50 dark:border-red-900/60 dark:bg-zinc-950 dark:text-red-300 dark:hover:bg-red-950/50"
+          >
+            <LogOut className="h-4 w-4" />
+            <span>Sign Out</span>
+          </button>
+        </div>
       </div>
     </div>
   );

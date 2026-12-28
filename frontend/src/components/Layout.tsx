@@ -23,7 +23,7 @@ const NAV_ITEMS: NavItem[] = [
   { to: '/', label: 'Diary', icon: BookOpen, end: true },
   { to: '/scan', label: 'Scan', icon: ScanBarcode },
   { to: '/recipes', label: 'Recipes', icon: ChefHat },
-  { to: '/progress', label: 'Progress', icon: TrendingUp },
+  { to: '/progress', label: 'Stats', icon: TrendingUp },
   { to: '/settings', label: 'Settings', icon: Settings },
 ];
 

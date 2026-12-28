@@ -11,6 +11,7 @@ from sqlalchemy import (
     ForeignKey,
     Integer,
     String,
+    Text,
     UniqueConstraint,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -140,4 +141,45 @@ class UserCarbSettings(Base):
     )
     exclude_fructose: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False
+    )
+
+
+class UserBodyProfile(Base):
+    __tablename__ = "user_body_profile"
+    __table_args__ = (
+        CheckConstraint(
+            "sex IN ('male', 'female', 'unspecified')",
+            name="ck_user_body_profile_sex",
+        ),
+        CheckConstraint(
+            "activity_level IN ('sedentary', 'light', 'moderate', 'active', 'very_active')",
+            name="ck_user_body_profile_activity_level",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("users.id", ondelete="CASCADE"),
+        unique=True,
+        nullable=False,
+        index=True,
+    )
+    height_cm: Mapped[float | None] = mapped_column(Float, nullable=True)
+    birth_year: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    sex: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="unspecified"
+    )
+    activity_level: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="moderate"
+    )
+    goal_weight_kg: Mapped[float | None] = mapped_column(Float, nullable=True)
+    waist_cm: Mapped[float | None] = mapped_column(Float, nullable=True)
+    neck_cm: Mapped[float | None] = mapped_column(Float, nullable=True)
+    hip_cm: Mapped[float | None] = mapped_column(Float, nullable=True)
+    visible_metrics_json: Mapped[str] = mapped_column(
+        Text, nullable=False, default="{}"
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
     )

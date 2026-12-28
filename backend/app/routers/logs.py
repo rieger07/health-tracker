@@ -17,6 +17,7 @@ from app.schemas.diary import (
     FoodLogCreateIn,
     FoodLogEntry,
     FoodLogUpdateIn,
+    NutritionStatsOut,
 )
 from app.schemas.suggestions import (
     AiMealSuggestionsOut,
@@ -31,6 +32,7 @@ from app.services.diary import (
     delete_food_log,
     get_daily_diary,
     get_logs_summary,
+    get_nutrition_stats,
     update_food_log,
 )
 from app.services.suggestions import (
@@ -61,6 +63,15 @@ def get_summary_route(
     db: Session = Depends(get_db),
 ) -> list[DailySummaryPoint]:
     return get_logs_summary(db, current_user, days)
+
+
+@router.get("/stats", response_model=NutritionStatsOut)
+def get_stats_route(
+    days: int = Query(default=30, ge=1, le=365),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> NutritionStatsOut:
+    return get_nutrition_stats(db, current_user, days)
 
 
 @router.post("/copy-day", response_model=CopyDayResponse)

@@ -20,6 +20,7 @@ from app.routers import (
     goals,
     images,
     logs,
+    profile,
     recipes,
     scanner,
     sharing,
@@ -62,6 +63,7 @@ app = FastAPI(title=settings.APP_NAME, lifespan=lifespan)
 for module_router in (
     auth.router,
     goals.router,
+    profile.router,
     foods.router,
     images.router,
     admin.router,
@@ -97,6 +99,32 @@ def get_config(db: Session = Depends(get_db)) -> dict[str, object]:
     }
 
 
+_NO_CACHE_HEADERS = {
+    "Cache-Control": "no-cache, no-store, must-revalidate",
+    "Pragma": "no-cache",
+    "Expires": "0",
+}
+_IMMUTABLE_ASSET_HEADERS = {
+    "Cache-Control": "public, max-age=31536000, immutable",
+}
+_NO_CACHE_FILENAMES = {
+    "index.html",
+    "sw.js",
+    "registerSW.js",
+    "manifest.webmanifest",
+}
+
+
+class _ImmutableStaticFiles(StaticFiles):
+    async def get_response(self, path: str, scope):
+        response = await super().get_response(path, scope)
+        if response.status_code in (200, 304):
+            response.headers["Cache-Control"] = _IMMUTABLE_ASSET_HEADERS[
+                "Cache-Control"
+            ]
+        return response
+
+
 def _mount_frontend(application: FastAPI) -> None:
     if not settings.FRONTEND_DIST_DIR:
         return
@@ -109,7 +137,7 @@ def _mount_frontend(application: FastAPI) -> None:
     if assets_dir.is_dir():
         application.mount(
             "/assets",
-            StaticFiles(directory=str(assets_dir)),
+            _ImmutableStaticFiles(directory=str(assets_dir)),
             name="assets",
         )
 
@@ -128,8 +156,12 @@ def _mount_frontend(application: FastAPI) -> None:
             and candidate.is_relative_to(dist_dir)
             and candidate.is_file()
         ):
+            if candidate.name in _NO_CACHE_FILENAMES or candidate.name.startswith(
+                "workbox-"
+            ):
+                return FileResponse(str(candidate), headers=_NO_CACHE_HEADERS)
             return FileResponse(str(candidate))
-        return FileResponse(str(index_file))
+        return FileResponse(str(index_file), headers=_NO_CACHE_HEADERS)
 
 
 _mount_frontend(app)
