@@ -17,10 +17,12 @@ import {
 import {
   ApiError,
   createFoodLog,
+  deleteFoodImage,
   extractLabelImage,
   fetchFood,
   fetchGoals,
   lookupBarcode,
+  uploadFoodImage,
 } from '../api/client';
 import type {
   BarcodeLookupResult,
@@ -30,6 +32,7 @@ import type {
 } from '../api/types';
 import { BarcodeCamera } from '../components/BarcodeCamera';
 import { FractionInput } from '../components/FractionInput';
+import { ImageUploadControl } from '../components/ImageUploadControl';
 import { LabelReviewForm } from '../components/LabelReviewForm';
 import { useAuth } from '../context/AuthContext';
 import { decodeBarcodeFromImageFile } from '../utils/barcodeImage';
@@ -415,8 +418,41 @@ export function ScannerPage() {
     }
   };
 
+  const invalidateFoodImageQueries = useCallback(
+    (foodId: number) =>
+      Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['food-search'] }),
+        queryClient.invalidateQueries({ queryKey: ['foods'] }),
+        queryClient.invalidateQueries({ queryKey: ['food-detail', foodId] }),
+        queryClient.invalidateQueries({ queryKey: ['diary'] }),
+        queryClient.invalidateQueries({ queryKey: ['recipes'] }),
+      ]),
+    [queryClient],
+  );
+
+  const handleUploadActiveFoodImage = async (blob: Blob) => {
+    if (!activeFood) return;
+    const result = await uploadFoodImage(activeFood.id, blob);
+    setActiveFood((prev) =>
+      prev && prev.id === activeFood.id ? { ...prev, image_url: result.image_url } : prev,
+    );
+    await invalidateFoodImageQueries(activeFood.id);
+  };
+
+  const handleRemoveActiveFoodImage = async () => {
+    if (!activeFood) return;
+    await deleteFoodImage(activeFood.id);
+    setActiveFood((prev) =>
+      prev && prev.id === activeFood.id ? { ...prev, image_url: null } : prev,
+    );
+    await invalidateFoodImageQueries(activeFood.id);
+  };
+
   const activeFoodIsShared = Boolean(
     activeFood?.owner_name && activeFood.owner_user_id !== user?.id,
+  );
+  const activeFoodImageLocked = Boolean(
+    activeFood && activeFood.source === 'recipe' && activeFood.owner_user_id !== user?.id,
   );
   const canUpdateActiveFoodInPlace = Boolean(
     activeFood && user && activeFood.owner_user_id === user.id,
@@ -738,6 +774,22 @@ export function ScannerPage() {
                 </p>
               )}
             </div>
+          </div>
+
+          {/* Thumbnail Photo */}
+          <div className="rounded-md border border-zinc-200 bg-zinc-50 p-3 dark:border-zinc-800 dark:bg-zinc-950">
+            <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-zinc-700 dark:text-zinc-300">
+              Thumbnail Photo
+            </h3>
+            <ImageUploadControl
+              imageUrl={activeFood.image_url}
+              alt={activeFood.name}
+              kind={activeFood.source === 'recipe' ? 'recipe' : 'food'}
+              disabled={activeFoodImageLocked}
+              disabledReason="Only the recipe owner can change a recipe photo."
+              onUpload={handleUploadActiveFoodImage}
+              onRemove={handleRemoveActiveFoodImage}
+            />
           </div>
 
           {/* Update from Label Section */}

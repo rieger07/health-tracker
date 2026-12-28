@@ -10,6 +10,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -60,6 +61,34 @@ class Recipe(Base):
         cascade="all, delete-orphan",
         order_by="RecipeIngredient.sort_order",
     )
+    tags: Mapped[list[RecipeTag]] = relationship(
+        "RecipeTag",
+        back_populates="recipe",
+        cascade="all, delete-orphan",
+        order_by="RecipeTag.tag",
+    )
+
+
+class RecipeTag(Base):
+    __tablename__ = "recipe_tags"
+    __table_args__ = (
+        UniqueConstraint(
+            "recipe_id",
+            "tag",
+            name="uq_recipe_tags_recipe_tag",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    recipe_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("recipes.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    tag: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+
+    recipe: Mapped[Recipe] = relationship("Recipe", back_populates="tags")
 
 
 class RecipeIngredient(Base):

@@ -50,6 +50,7 @@ class FoodDetail(BaseModel):
     cholesterol_mg: float | None = None
     sodium_mg: float | None = None
     is_archived: bool
+    image_url: str | None = None
     portions: list[FoodPortionOut] = Field(default_factory=list)
     micronutrients: list[NutrientAmountOut] = Field(default_factory=list)
     recipe_id: int | None = None

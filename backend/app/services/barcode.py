@@ -13,6 +13,7 @@ from app.database import sync_food_fts
 from app.models.food import Food, FoodNutrient, FoodPortion, Nutrient
 from app.models.recipe import Recipe
 from app.schemas.scanner import FoodDetail, FoodPortionOut, NutrientAmountOut
+from app.services.images import get_food_image_urls_map
 from app.services.sharing import get_owner_names_map, get_shared_owner_ids
 
 logger = logging.getLogger(__name__)
@@ -511,6 +512,12 @@ def serialize_food_detail(
             food.owner_user_id
         )
 
+    image_url: str | None = None
+    if effective_viewer_id is not None:
+        image_url = get_food_image_urls_map(db, [food.id], effective_viewer_id).get(
+            food.id
+        )
+
     recipe_id = db.scalar(select(Recipe.id).where(Recipe.food_id == food.id))
 
     portions = [
@@ -577,6 +584,7 @@ def serialize_food_detail(
         cholesterol_mg=food.cholesterol_mg,
         sodium_mg=food.sodium_mg,
         is_archived=food.is_archived,
+        image_url=image_url,
         portions=portions,
         micronutrients=micronutrients,
         recipe_id=recipe_id,

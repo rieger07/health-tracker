@@ -1069,3 +1069,187 @@ def test_net_carbs_calculation_and_goal_exclusions(
     )
     assert clamp_resp.status_code == 201
     assert clamp_resp.json()["net_carbs_g"] == pytest.approx(0.0)
+
+
+def test_recipe_categories_tags_filtering_fts_and_image_urls(
+    client: TestClient, db_session: Session
+) -> None:
+    # Register Alice and Bob
+    r_a = client.post(
+        "/api/auth/register",
+        json={"email": "alice_cat@example.com", "display_name": "Alice", "password": "password123"},
+    )
+    assert r_a.status_code == 201
+    r_b = client.post(
+        "/api/auth/register",
+        json={"email": "bob_cat@example.com", "display_name": "Bob", "password": "password123"},
+    )
+    assert r_b.status_code == 201
+    bob_id = r_b.json()["id"]
+
+    assert (
+        client.post(
+            "/api/auth/login",
+            json={"email": "alice_cat@example.com", "password": "password123"},
+        ).status_code
+        == 200
+    )
+
+    broth = _create_global_food(
+        db_session,
+        name="Chicken Broth",
+        calories_kcal=15.0,
+        protein_g=1.5,
+        carbs_g=1.0,
+        fat_g=0.5,
+    )
+
+    # Create categorized & tagged recipe (with extra spaces/dupes/empty strings).
+    r1_resp = client.post(
+        "/api/recipes",
+        json={
+            "name": "Winter Soup",
+            "category": "  Main   Dish  ",
+            "tags": ["  High  Protein ", "high protein", "", "KETO", "  "],
+            "servings_yield": 2,
+            "ingredients": [
+                {"ingredient_food_id": broth.id, "quantity": 200, "unit_type": "g"}
+            ],
+        },
+    )
+    assert r1_resp.status_code == 201, r1_resp.text
+    r1 = r1_resp.json()
+    assert r1["category"] == "Main Dish"
+    assert r1["tags"] == ["high protein", "keto"]
+    assert r1["image_url"] is None
+
+    # Create uncategorized recipe.
+    r2_resp = client.post(
+        "/api/recipes",
+        json={
+            "name": "Simple Broth Cup",
+            "category": "   ",
+            "tags": ["Quick"],
+            "servings_yield": 1,
+            "ingredients": [
+                {"ingredient_food_id": broth.id, "quantity": 100, "unit_type": "g"}
+            ],
+        },
+    )
+    assert r2_resp.status_code == 201, r2_resp.text
+    r2 = r2_resp.json()
+    assert r2["category"] is None
+    assert r2["tags"] == ["quick"]
+
+    # Tag exceeding 32 chars is rejected.
+    bad_tag = client.post(
+        "/api/recipes",
+        json={
+            "name": "Bad Tag Recipe",
+            "tags": ["x" * 33],
+            "servings_yield": 1,
+            "ingredients": [],
+        },
+    )
+    assert bad_tag.status_code == 400
+
+    # Filtering: category, uncategorized, tag, and q (name/category/tag).
+    by_cat = client.get("/api/recipes?category=main%20dish").json()
+    assert [r["id"] for r in by_cat] == [r1["id"]]
+
+    by_uncat = client.get("/api/recipes?category=uncategorized").json()
+    assert [r["id"] for r in by_uncat] == [r2["id"]]
+
+    by_tag = client.get("/api/recipes?tag=HIGH%20PROTEIN").json()
+    assert [r["id"] for r in by_tag] == [r1["id"]]
+
+    by_q_name = client.get("/api/recipes?q=broth").json()
+    assert [r["id"] for r in by_q_name] == [r2["id"]]
+
+    by_q_cat = client.get("/api/recipes?q=dish").json()
+    assert [r["id"] for r in by_q_cat] == [r1["id"]]
+
+    by_q_tag = client.get("/api/recipes?q=keto").json()
+    assert [r["id"] for r in by_q_tag] == [r1["id"]]
+
+    # Update category & tags.
+    r1_upd = client.put(
+        f"/api/recipes/{r1['id']}",
+        json={
+            "name": "Winter Soup",
+            "category": "Comfort Food",
+            "tags": ["Cozy", "  keto  "],
+            "servings_yield": 2,
+            "ingredients": [
+                {"ingredient_food_id": broth.id, "quantity": 200, "unit_type": "g"}
+            ],
+        },
+    )
+    assert r1_upd.status_code == 200, r1_upd.text
+    assert r1_upd.json()["category"] == "Comfort Food"
+    assert r1_upd.json()["tags"] == ["cozy", "keto"]
+
+    # FTS index matches updated recipe category.
+    fts_hits = db_session.execute(
+        text("SELECT food_id FROM foods_fts WHERE foods_fts MATCH :q"),
+        {"q": "Comfort"},
+    ).scalars().all()
+    assert r1["food_id"] in fts_hits
+
+    # Upload a minimal valid JPEG thumbnail for Alice's recipe.
+    minimal_jpeg = (
+        b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x01\x00`\x00`\x00\x00"
+        b"\xff\xdb\x00C\x00\x08\x06\x06\x07\x06\x05\x08\x07\x07\x07\t\t"
+        b"\xff\xd9"
+    )
+    img_resp = client.post(
+        f"/api/foods/{r1['food_id']}/image",
+        files={"image": ("soup.jpg", minimal_jpeg, "image/jpeg")},
+    )
+    assert img_resp.status_code == 200, img_resp.text
+    image_url = img_resp.json()["image_url"]
+    assert image_url.startswith("/api/images/")
+
+    # image_url appears on Alice's recipe list & detail.
+    alice_list = {r["id"]: r for r in client.get("/api/recipes").json()}
+    assert alice_list[r1["id"]]["image_url"] == image_url
+    assert alice_list[r2["id"]]["image_url"] is None
+    assert client.get(f"/api/recipes/{r1['id']}").json()["image_url"] == image_url
+
+    # Share with Bob -> Bob sees image_url on shared recipe list, detail, and diary log.
+    assert client.put(f"/api/sharing/{bob_id}", json={"enabled": True}).status_code == 200
+    assert (
+        client.post(
+            "/api/auth/login",
+            json={"email": "bob_cat@example.com", "password": "password123"},
+        ).status_code
+        == 200
+    )
+
+    bob_list = {r["id"]: r for r in client.get("/api/recipes").json()}
+    assert bob_list[r1["id"]]["image_url"] == image_url
+    assert bob_list[r1["id"]]["category"] == "Comfort Food"
+    assert bob_list[r1["id"]]["tags"] == ["cozy", "keto"]
+    assert client.get(f"/api/recipes/{r1['id']}").json()["image_url"] == image_url
+
+    today = date.today().isoformat()
+    log_resp = client.post(
+        "/api/logs",
+        json={
+            "log_date": today,
+            "meal_slot": "lunch",
+            "food_id": r1["food_id"],
+            "quantity": 1,
+            "unit_type": "serving",
+        },
+    )
+    assert log_resp.status_code == 201, log_resp.text
+    log_id = log_resp.json()["id"]
+    assert log_resp.json()["image_url"] == image_url
+
+    patch_resp = client.patch(f"/api/logs/{log_id}", json={"meal_slot": "dinner"})
+    assert patch_resp.status_code == 200
+    assert patch_resp.json()["image_url"] == image_url
+
+    diary_resp = client.get(f"/api/logs?date={today}").json()
+    assert diary_resp["meals"]["dinner"][0]["image_url"] == image_url

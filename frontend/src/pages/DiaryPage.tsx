@@ -35,6 +35,7 @@ import type {
 } from '../api/types';
 import { FoodPickerModal } from '../components/FoodPickerModal';
 import type { FoodPickerSelection } from '../components/FoodPickerModal';
+import { FoodThumbnail } from '../components/FoodThumbnail';
 import { FractionInput } from '../components/FractionInput';
 import { MacroRings } from '../components/MacroRings';
 import { MicroBreakdown } from '../components/MicroBreakdown';
@@ -827,6 +828,13 @@ export function DiaryPage() {
                             key={entry.id}
                             className="flex items-center justify-between gap-3 px-4 py-3 transition-colors hover:bg-zinc-50/70 dark:hover:bg-zinc-800/30"
                           >
+                            {entry.image_url && (
+                              <FoodThumbnail
+                                imageUrl={entry.image_url}
+                                alt={entry.food_name_snapshot}
+                                size="sm"
+                              />
+                            )}
                             <div className="min-w-0 flex-1">
                               <p className="truncate text-sm font-medium text-zinc-900 dark:text-zinc-100">
                                 {entry.food_name_snapshot}

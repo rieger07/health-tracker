@@ -31,6 +31,7 @@ from app.schemas.diary import (
     WeightLogCreateIn,
     WeightMovingAvgPoint,
 )
+from app.services.images import get_food_image_urls_map
 from app.services.recipes import (
     OPTIONAL_MACROS,
     REQUIRED_MACROS,
@@ -91,6 +92,7 @@ def _parse_micronutrients_json(raw: str | None) -> dict[str, float]:
 def serialize_log_entry(
     entry: FoodLog,
     carb_settings: UserCarbSettings | None = None,
+    image_url: str | None = None,
 ) -> FoodLogEntry:
     micros = _parse_micronutrients_json(entry.micronutrients_json)
     if carb_settings is not None:
@@ -110,6 +112,7 @@ def serialize_log_entry(
         meal_slot=entry.meal_slot,
         food_id=entry.food_id,
         food_name_snapshot=entry.food_name_snapshot,
+        image_url=image_url,
         quantity=entry.quantity,
         unit_label=entry.unit_label,
         resolved_grams=entry.resolved_grams,
@@ -190,6 +193,8 @@ def get_daily_diary(db: Session, user: User, target_date: date) -> DailyDiaryOut
     )
     goal = _get_goal_for_date(db, user.id, target_date)
     carb_settings = get_or_create_carb_settings(db, user.id)
+    food_ids = [entry.food_id for entry in logs if entry.food_id is not None]
+    image_urls = get_food_image_urls_map(db, food_ids, user.id)
 
     meals_map: dict[str, list[FoodLogEntry]] = {slot: [] for slot in MEAL_SLOTS}
     totals_dict: dict[str, float] = {
@@ -201,7 +206,11 @@ def get_daily_diary(db: Session, user: User, target_date: date) -> DailyDiaryOut
     total_entries = len(logs)
 
     for entry in logs:
-        serialized = serialize_log_entry(entry, carb_settings=carb_settings)
+        serialized = serialize_log_entry(
+            entry,
+            carb_settings=carb_settings,
+            image_url=image_urls.get(entry.food_id) if entry.food_id is not None else None,
+        )
         meals_map.setdefault(entry.meal_slot, []).append(serialized)
 
         for field in REQUIRED_MACROS + OPTIONAL_MACROS:
@@ -310,7 +319,12 @@ def create_food_log(db: Session, user: User, payload: FoodLogCreateIn) -> FoodLo
     db.commit()
     db.refresh(log_entry)
     carb_settings = get_or_create_carb_settings(db, user.id)
-    return serialize_log_entry(log_entry, carb_settings=carb_settings)
+    image_url = (
+        get_food_image_urls_map(db, [log_entry.food_id], user.id).get(log_entry.food_id)
+        if log_entry.food_id is not None
+        else None
+    )
+    return serialize_log_entry(log_entry, carb_settings=carb_settings, image_url=image_url)
 
 
 def update_food_log(
@@ -376,7 +390,12 @@ def update_food_log(
     db.commit()
     db.refresh(log_entry)
     carb_settings = get_or_create_carb_settings(db, user.id)
-    return serialize_log_entry(log_entry, carb_settings=carb_settings)
+    image_url = (
+        get_food_image_urls_map(db, [log_entry.food_id], user.id).get(log_entry.food_id)
+        if log_entry.food_id is not None
+        else None
+    )
+    return serialize_log_entry(log_entry, carb_settings=carb_settings, image_url=image_url)
 
 
 def delete_food_log(db: Session, user: User, log_id: int) -> None:

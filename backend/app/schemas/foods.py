@@ -50,6 +50,7 @@ class FoodSummary(BaseModel):
     id: int
     owner_user_id: int | None = None
     owner_name: str | None = None
+    image_url: str | None = None
     source: FoodSource
     name: str
     brand: str | None = None

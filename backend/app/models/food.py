@@ -10,6 +10,7 @@ from sqlalchemy import (
     ForeignKey,
     Integer,
     String,
+    UniqueConstraint,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -143,3 +144,34 @@ class FoodNutrient(Base):
 
     food: Mapped[Food] = relationship("Food", back_populates="nutrient_values")
     nutrient: Mapped[Nutrient] = relationship("Nutrient")
+
+
+class FoodImage(Base):
+    __tablename__ = "food_images"
+    __table_args__ = (
+        UniqueConstraint(
+            "food_id",
+            "owner_user_id",
+            name="uq_food_images_food_owner",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    food_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("foods.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    owner_user_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    filename: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
+    content_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
+    )

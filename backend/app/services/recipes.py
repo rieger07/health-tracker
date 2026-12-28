@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections import deque
 from datetime import datetime, timezone
 
@@ -10,8 +11,9 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.database import delete_food_fts, sync_food_fts
 from app.models.food import Food, FoodNutrient, FoodPortion, Nutrient
-from app.models.recipe import Recipe, RecipeIngredient
+from app.models.recipe import Recipe, RecipeIngredient, RecipeTag
 from app.models.user import User
+from app.services.images import get_food_image_urls_map
 from app.services.sharing import get_owner_names_map, get_shared_owner_ids
 from app.schemas.recipes import (
     RecipeCreateIn,
@@ -48,6 +50,53 @@ def utcnow() -> datetime:
 
 def format_quantity(quantity: float) -> str:
     return f"{quantity:g}"
+
+
+_WS_RE = re.compile(r"\s+")
+
+
+def _normalize_category(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    cleaned = _WS_RE.sub(" ", raw.strip())
+    return cleaned or None
+
+
+def _normalize_tags(raw_tags: list[str] | None) -> list[str]:
+    if not raw_tags:
+        return []
+    result: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_tags:
+        if not isinstance(raw, str):
+            continue
+        cleaned = _WS_RE.sub(" ", raw.strip().lower())
+        if not cleaned:
+            continue
+        if len(cleaned) > 32:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Tag '{cleaned}' exceeds 32 characters",
+            )
+        if cleaned in seen:
+            continue
+        seen.add(cleaned)
+        result.append(cleaned)
+        if len(result) >= 10:
+            break
+    return result
+
+
+def _sync_recipe_tags(db: Session, recipe: Recipe, normalized_tags: list[str]) -> None:
+    desired = set(normalized_tags)
+    existing_by_tag = {t.tag: t for t in recipe.tags}
+    for tag_str, tag_obj in list(existing_by_tag.items()):
+        if tag_str not in desired:
+            recipe.tags.remove(tag_obj)
+            db.delete(tag_obj)
+    for tag_str in normalized_tags:
+        if tag_str not in existing_by_tag:
+            recipe.tags.append(RecipeTag(recipe_id=recipe.id, tag=tag_str))
 
 
 def compute_percent_dv_safe(nutrient: Nutrient | None, amount: float) -> float | None:
@@ -289,6 +338,7 @@ def _load_recipe_full(db: Session, recipe_id: int) -> Recipe | None:
             .selectinload(Food.nutrient_values)
             .selectinload(FoodNutrient.nutrient),
             selectinload(Recipe.ingredients).selectinload(RecipeIngredient.portion),
+            selectinload(Recipe.tags),
         )
         .where(Recipe.id == recipe_id)
     )
@@ -636,6 +686,7 @@ def serialize_recipe_summary(
     *,
     viewer_user_id: int | None = None,
     owner_names: dict[int, str] | None = None,
+    image_urls: dict[int, str] | None = None,
 ) -> RecipeSummary:
     total_macros, per_serving, _t_micro, _s_micro = _compute_recipe_totals_for_response(recipe)
     is_owner = True if viewer_user_id is None else (recipe.owner_user_id == viewer_user_id)
@@ -647,6 +698,9 @@ def serialize_recipe_summary(
         owner_name=owner_name,
         is_owner=is_owner,
         name=recipe.food.name,
+        category=recipe.food.category,
+        tags=[t.tag for t in recipe.tags],
+        image_url=(image_urls or {}).get(recipe.food_id),
         servings_yield=recipe.servings_yield,
         total_cooked_weight_g=recipe.total_cooked_weight_g,
         ingredient_count=len(recipe.ingredients),
@@ -662,6 +716,7 @@ def serialize_recipe_detail(
     *,
     viewer_user_id: int | None = None,
     owner_names: dict[int, str] | None = None,
+    image_urls: dict[int, str] | None = None,
 ) -> RecipeDetail:
     total_macros, per_serving, total_micros, per_serving_micros = (
         _compute_recipe_totals_for_response(recipe)
@@ -700,6 +755,9 @@ def serialize_recipe_detail(
         owner_name=owner_name,
         is_owner=is_owner,
         name=recipe.food.name,
+        category=recipe.food.category,
+        tags=[t.tag for t in recipe.tags],
+        image_url=(image_urls or {}).get(recipe.food_id),
         instructions=recipe.instructions,
         servings_yield=recipe.servings_yield,
         total_cooked_weight_g=recipe.total_cooked_weight_g,
@@ -760,7 +818,14 @@ def _validate_and_build_ingredients(
     return built
 
 
-def list_recipes(db: Session, user: User) -> list[RecipeSummary]:
+def list_recipes(
+    db: Session,
+    user: User,
+    *,
+    q: str | None = None,
+    category: str | None = None,
+    tag: str | None = None,
+) -> list[RecipeSummary]:
     shared_owner_ids = get_shared_owner_ids(db, user.id)
     visibility = (
         or_(Recipe.owner_user_id == user.id, Recipe.owner_user_id.in_(shared_owner_ids))
@@ -776,6 +841,7 @@ def list_recipes(db: Session, user: User) -> list[RecipeSummary]:
                 .selectinload(Food.nutrient_values)
                 .selectinload(FoodNutrient.nutrient),
                 selectinload(Recipe.ingredients),
+                selectinload(Recipe.tags),
             )
             .where(
                 visibility,
@@ -784,12 +850,50 @@ def list_recipes(db: Session, user: User) -> list[RecipeSummary]:
             .order_by(Recipe.updated_at.desc(), Recipe.id.desc())
         )
     )
+
+    norm_category = _normalize_category(category)
+    if norm_category is not None:
+        cat_lower = norm_category.lower()
+        if cat_lower == "uncategorized":
+            recipes = [r for r in recipes if r.food.category is None]
+        else:
+            recipes = [
+                r for r in recipes if (r.food.category or "").lower() == cat_lower
+            ]
+
+    norm_tag = _WS_RE.sub(" ", tag.strip().lower()) if tag else ""
+    if norm_tag:
+        recipes = [
+            r for r in recipes if any(t.tag.lower() == norm_tag for t in r.tags)
+        ]
+
+    norm_q = q.strip().lower() if q else ""
+    if norm_q:
+        recipes = [
+            r
+            for r in recipes
+            if norm_q in (r.food.name or "").lower()
+            or norm_q in (r.food.category or "").lower()
+            or any(norm_q in t.tag.lower() for t in r.tags)
+        ]
+
     owner_names = get_owner_names_map(
         db,
         {r.owner_user_id for r in recipes if r.owner_user_id != user.id},
     )
+    image_urls = get_food_image_urls_map(
+        db,
+        [r.food_id for r in recipes],
+        user.id,
+        shared_owner_ids=shared_owner_ids,
+    )
     return [
-        serialize_recipe_summary(r, viewer_user_id=user.id, owner_names=owner_names)
+        serialize_recipe_summary(
+            r,
+            viewer_user_id=user.id,
+            owner_names=owner_names,
+            image_urls=image_urls,
+        )
         for r in recipes
     ]
 
@@ -801,7 +905,13 @@ def get_recipe_detail(db: Session, recipe_id: int, user: User) -> RecipeDetail:
         if recipe.owner_user_id != user.id
         else {}
     )
-    return serialize_recipe_detail(recipe, viewer_user_id=user.id, owner_names=owner_names)
+    image_urls = get_food_image_urls_map(db, [recipe.food_id], user.id)
+    return serialize_recipe_detail(
+        recipe,
+        viewer_user_id=user.id,
+        owner_names=owner_names,
+        image_urls=image_urls,
+    )
 
 
 def create_recipe(db: Session, payload: RecipeCreateIn, user: User) -> RecipeDetail:
@@ -811,12 +921,14 @@ def create_recipe(db: Session, payload: RecipeCreateIn, user: User) -> RecipeDet
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Recipe name cannot be empty",
         )
+    normalized_category = _normalize_category(payload.category)
+    normalized_tags = _normalize_tags(payload.tags)
 
     backing_food = Food(
         owner_user_id=user.id,
         source="recipe",
         name=name,
-        category="Recipe",
+        category=normalized_category,
         basis_unit="g" if (payload.total_cooked_weight_g and payload.total_cooked_weight_g > 0) else "serving",
         basis_amount=100.0 if (payload.total_cooked_weight_g and payload.total_cooked_weight_g > 0) else 1.0,
         servings_per_package=payload.servings_yield,
@@ -839,6 +951,8 @@ def create_recipe(db: Session, payload: RecipeCreateIn, user: User) -> RecipeDet
     db.add(recipe)
     db.flush()
 
+    _sync_recipe_tags(db, recipe, normalized_tags)
+
     built_ingredients = _validate_and_build_ingredients(db, recipe, payload.ingredients, user)
     for ing in built_ingredients:
         db.add(ing)
@@ -850,7 +964,12 @@ def create_recipe(db: Session, payload: RecipeCreateIn, user: User) -> RecipeDet
 
     refreshed = _load_recipe_full(db, recipe.id)
     assert refreshed is not None
-    return serialize_recipe_detail(refreshed, viewer_user_id=user.id)
+    image_urls = get_food_image_urls_map(db, [refreshed.food_id], user.id)
+    return serialize_recipe_detail(
+        refreshed,
+        viewer_user_id=user.id,
+        image_urls=image_urls,
+    )
 
 
 def update_recipe(
@@ -867,6 +986,8 @@ def update_recipe(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Recipe name cannot be empty",
         )
+    normalized_category = _normalize_category(payload.category)
+    normalized_tags = _normalize_tags(payload.tags)
 
     # Validate ingredients & check cycles before mutating.
     ingredient_food_ids = [item.ingredient_food_id for item in payload.ingredients]
@@ -875,9 +996,11 @@ def update_recipe(
 
     # Apply metadata changes.
     recipe.food.name = name
+    recipe.food.category = normalized_category
     recipe.instructions = payload.instructions
     recipe.servings_yield = payload.servings_yield
     recipe.total_cooked_weight_g = payload.total_cooked_weight_g
+    _sync_recipe_tags(db, recipe, normalized_tags)
 
     # Replace ingredients.
     for old_ing in list(recipe.ingredients):
@@ -896,7 +1019,12 @@ def update_recipe(
 
     refreshed = _load_recipe_full(db, recipe.id)
     assert refreshed is not None
-    return serialize_recipe_detail(refreshed, viewer_user_id=user.id)
+    image_urls = get_food_image_urls_map(db, [refreshed.food_id], user.id)
+    return serialize_recipe_detail(
+        refreshed,
+        viewer_user_id=user.id,
+        image_urls=image_urls,
+    )
 
 
 def delete_recipe(db: Session, recipe_id: int, user: User) -> None:

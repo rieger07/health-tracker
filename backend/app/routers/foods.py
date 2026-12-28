@@ -22,6 +22,7 @@ from app.schemas.foods import (
     NutrientAmount,
 )
 from app.services.auth import get_current_user
+from app.services.images import get_food_image_urls_map
 from app.services.nutrients import compute_percent_dv, get_nutrient_map_by_key
 from app.services.sharing import get_owner_names_map, get_shared_owner_ids
 
@@ -183,18 +184,28 @@ def _build_food_summaries(
     db: Session,
     foods: list[Food],
     viewer_user_id: int,
+    shared_owner_ids: list[int] | None = None,
 ) -> list[FoodSummary]:
+    if not foods:
+        return []
     other_owner_ids = {
         int(f.owner_user_id)
         for f in foods
         if f.owner_user_id is not None and f.owner_user_id != viewer_user_id
     }
     owner_names = get_owner_names_map(db, other_owner_ids) if other_owner_ids else {}
+    image_urls = get_food_image_urls_map(
+        db,
+        [int(f.id) for f in foods],
+        viewer_user_id,
+        shared_owner_ids=shared_owner_ids,
+    )
     summaries: list[FoodSummary] = []
     for f in foods:
         summary = FoodSummary.model_validate(f)
         if f.owner_user_id is not None and f.owner_user_id != viewer_user_id:
             summary.owner_name = owner_names.get(int(f.owner_user_id))
+        summary.image_url = image_urls.get(int(f.id))
         summaries.append(summary)
     return summaries
 
@@ -203,6 +214,7 @@ def _build_food_detail(
     db: Session,
     food: Food,
     viewer_user_id: int | None = None,
+    shared_owner_ids: list[int] | None = None,
 ) -> FoodDetail:
     micronutrients: list[NutrientAmount] = []
     for fn in sorted(food.nutrient_values, key=lambda item: item.nutrient.name):
@@ -229,8 +241,18 @@ def _build_food_detail(
             int(food.owner_user_id)
         )
 
+    image_url: str | None = None
+    if viewer_user_id is not None:
+        image_url = get_food_image_urls_map(
+            db,
+            [int(food.id)],
+            viewer_user_id,
+            shared_owner_ids=shared_owner_ids,
+        ).get(int(food.id))
+
     detail = FoodDetail.model_validate(food)
     detail.owner_name = owner_name
+    detail.image_url = image_url
     detail.micronutrients = micronutrients
     detail.recipe_id = recipe_id
     return detail
@@ -403,7 +425,9 @@ def _search_foods_impl(
             ordered_foods = [
                 foods_by_id[fid] for fid in ordered_ids if fid in foods_by_id
             ]
-            return _build_food_summaries(db, ordered_foods, current_user.id)
+            return _build_food_summaries(
+                db, ordered_foods, current_user.id, shared_owner_ids=shared_owner_ids
+            )
 
         # Fallback to popular starter/visible foods when user has no matching logs yet
         fallback_stmt = select(Food).where(
@@ -421,7 +445,10 @@ def _search_foods_impl(
             key=lambda f: (_SOURCE_RANK.get(f.source, 99), f.name.lower()),
         )
         return _build_food_summaries(
-            db, candidates_sorted[offset : offset + limit], current_user.id
+            db,
+            candidates_sorted[offset : offset + limit],
+            current_user.id,
+            shared_owner_ids=shared_owner_ids,
         )
 
     tokens = _tokenize(cleaned_q)
@@ -488,7 +515,9 @@ def _search_foods_impl(
 
     ranked = sorted(foods, key=_rank_key)
     page = ranked[offset : offset + limit]
-    return _build_food_summaries(db, page, current_user.id)
+    return _build_food_summaries(
+        db, page, current_user.id, shared_owner_ids=shared_owner_ids
+    )
 
 
 @router.get("/search", response_model=list[FoodSummary])
@@ -529,6 +558,7 @@ def get_food(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Food not found",
         )
+    shared_owner_ids: list[int] | None = None
     if food.owner_user_id is not None and food.owner_user_id != current_user.id:
         shared_owner_ids = get_shared_owner_ids(db, current_user.id)
         if food.owner_user_id not in shared_owner_ids or food.is_archived:
@@ -536,7 +566,12 @@ def get_food(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Food not found",
             )
-    return _build_food_detail(db, food, viewer_user_id=current_user.id)
+    return _build_food_detail(
+        db,
+        food,
+        viewer_user_id=current_user.id,
+        shared_owner_ids=shared_owner_ids,
+    )
 
 
 @router.post("", response_model=FoodDetail, status_code=status.HTTP_201_CREATED)

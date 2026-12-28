@@ -72,6 +72,7 @@ export interface FoodSummary {
   brand: string | null;
   category: string | null;
   barcode: string | null;
+  image_url?: string | null;
   basis_unit: 'g' | 'serving';
   basis_amount: number;
   serving_size_g: number | null;
@@ -208,6 +209,9 @@ export interface RecipeSummary {
   owner_name?: string | null;
   is_owner?: boolean;
   name: string;
+  category?: string | null;
+  tags?: string[];
+  image_url?: string | null;
   servings_yield: number;
   total_cooked_weight_g: number | null;
   ingredient_count: number;
@@ -229,10 +233,17 @@ export interface RecipeDetail extends RecipeSummary {
 
 export interface RecipeWriteInput {
   name: string;
+  category?: string | null;
+  tags?: string[];
   instructions?: string | null;
   servings_yield: number;
   total_cooked_weight_g?: number | null;
   ingredients: RecipeIngredientIn[];
+}
+
+export interface FoodImageOut {
+  food_id: number;
+  image_url: string;
 }
 
 export interface FoodLogEntry {
@@ -241,6 +252,7 @@ export interface FoodLogEntry {
   meal_slot: MealSlot;
   food_id: number | null;
   food_name_snapshot: string;
+  image_url?: string | null;
   quantity: number;
   unit_label: string;
   resolved_grams: number | null;

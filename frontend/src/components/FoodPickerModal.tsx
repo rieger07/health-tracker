@@ -15,6 +15,7 @@ import {
   unitOptionsForFood,
 } from '../utils/units';
 import { CustomFoodModal } from './CustomFoodModal';
+import { FoodThumbnail } from './FoodThumbnail';
 import { FractionInput } from './FractionInput';
 
 export interface FoodPickerSelection {
@@ -608,6 +609,15 @@ export function FoodPickerModal({
                                   : 'hover:bg-zinc-50 dark:hover:bg-zinc-800/60',
                               ].join(' ')}
                             >
+                              {food.image_url && (
+                                <FoodThumbnail
+                                  imageUrl={food.image_url}
+                                  alt={food.name}
+                                  size="sm"
+                                  kind={food.source === 'recipe' ? 'recipe' : 'food'}
+                                  className="mt-0.5"
+                                />
+                              )}
                               <div className="min-w-0 flex-1 space-y-1">
                                 <p className="line-clamp-2 break-words text-sm font-medium leading-snug text-zinc-900 dark:text-zinc-100">
                                   {highlightQueryTokens(food.name, debouncedQuery)}
@@ -692,43 +702,53 @@ export function FoodPickerModal({
                   </div>
                 ) : activeFood ? (
                   <>
-                    <div className="flex flex-wrap items-center gap-2">
-                      {(() => {
-                        const badge = sourceBadgeMeta(activeFood.source);
-                        return (
-                          <span
-                            className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${badge.className}`}
-                          >
-                            {badge.label}
+                    <div className="flex items-start gap-3">
+                      {activeFood.image_url && (
+                        <FoodThumbnail
+                          imageUrl={activeFood.image_url}
+                          alt={activeFood.name}
+                          size="md"
+                          kind={activeFood.source === 'recipe' ? 'recipe' : 'food'}
+                        />
+                      )}
+                      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                        {(() => {
+                          const badge = sourceBadgeMeta(activeFood.source);
+                          return (
+                            <span
+                              className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${badge.className}`}
+                            >
+                              {badge.label}
+                            </span>
+                          );
+                        })()}
+                        {activeFood.owner_name && activeFood.owner_user_id !== user?.id && (
+                          <span className="rounded border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700 dark:border-indigo-800/70 dark:bg-indigo-950/60 dark:text-indigo-300">
+                            Shared · {activeFood.owner_name}
                           </span>
-                        );
-                      })()}
-                      {activeFood.owner_name && activeFood.owner_user_id !== user?.id && (
-                        <span className="rounded border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700 dark:border-indigo-800/70 dark:bg-indigo-950/60 dark:text-indigo-300">
-                          Shared · {activeFood.owner_name}
+                        )}
+                        {prepChipsForName(activeFood.name).map((chip) => (
+                          <span
+                            key={chip.label}
+                            className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${chip.className}`}
+                          >
+                            {chip.label}
+                          </span>
+                        ))}
+                        {activeFood.brand && (
+                          <span className="text-xs text-zinc-500 dark:text-zinc-400">
+                            {activeFood.brand}
+                          </span>
+                        )}
+                        {activeFood.category && (
+                          <span className="text-xs text-zinc-500 dark:text-zinc-400">
+                            {activeFood.category}
+                          </span>
+                        )}
+                        <span className="text-xs text-zinc-400 dark:text-zinc-500">
+                          Basis: {foodBasisSummary(activeFood)}
                         </span>
-                      )}
-                      {prepChipsForName(activeFood.name).map((chip) => (
-                        <span
-                          key={chip.label}
-                          className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${chip.className}`}
-                        >
-                          {chip.label}
-                        </span>
-                      ))}
-                      {activeFood.brand && (
-                        <span className="text-xs text-zinc-500 dark:text-zinc-400">
-                          {activeFood.brand}
-                        </span>
-                      )}
-                      {activeFood.category && (
-                        <span className="text-xs text-zinc-500 dark:text-zinc-400">
-                          {activeFood.category}
-                        </span>
-                      )}
-                      <span className="text-xs text-zinc-400 dark:text-zinc-500">
-                        Basis: {foodBasisSummary(activeFood)}
-                      </span>
+                      </div>
                     </div>
 
                     {submitError && (

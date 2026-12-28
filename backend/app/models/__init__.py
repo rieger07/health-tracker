@@ -1,6 +1,6 @@
-from app.models.food import Food, FoodNutrient, FoodPortion, Nutrient
+from app.models.food import Food, FoodImage, FoodNutrient, FoodPortion, Nutrient
 from app.models.log import FoodLog, WeightLog
-from app.models.recipe import Recipe, RecipeIngredient
+from app.models.recipe import Recipe, RecipeIngredient, RecipeTag
 from app.models.user import User, UserCarbSettings, UserGoal, UserShare
 
 __all__ = [
@@ -9,11 +9,13 @@ __all__ = [
     "UserShare",
     "UserCarbSettings",
     "Food",
+    "FoodImage",
     "FoodPortion",
     "Nutrient",
     "FoodNutrient",
     "Recipe",
     "RecipeIngredient",
+    "RecipeTag",
     "FoodLog",
     "WeightLog",
 ]

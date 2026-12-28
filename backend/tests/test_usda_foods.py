@@ -1066,3 +1066,51 @@ def test_shared_foods_visibility_owner_name_permissions_and_label_portion_refres
     )
     assert client.get("/api/foods/search", params={"source_group": "shared"}).json() == []
     assert client.get(f"/api/foods/{alice_food_id}").status_code == 404
+
+
+def test_food_image_url_in_search_detail_create_and_update(
+    auth_client,
+) -> None:
+    client: TestClient = auth_client(email="photouser@example.com", display_name="Photo")
+
+    create_res = client.post(
+        "/api/foods",
+        json={
+            "name": "Photo Berry Bowl",
+            "source": "custom",
+            "calories_kcal": 180,
+            "protein_g": 8,
+            "carbs_g": 28,
+            "fat_g": 4,
+        },
+    )
+    assert create_res.status_code == 201
+    food_id = create_res.json()["id"]
+    assert create_res.json()["image_url"] is None
+
+    # Minimal valid 1x1 PNG
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\rIDATx\x9cc`\x00\x00\x00"
+        b"\x02\x00\x01H\xaf\xa4q\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    upload_res = client.post(
+        f"/api/foods/{food_id}/image",
+        files={"image": ("bowl.png", png_bytes, "image/png")},
+    )
+    assert upload_res.status_code == 200, upload_res.text
+    expected_url = upload_res.json()["image_url"]
+    assert expected_url and expected_url.startswith("/api/images/")
+
+    detail_res = client.get(f"/api/foods/{food_id}")
+    assert detail_res.status_code == 200
+    assert detail_res.json()["image_url"] == expected_url
+
+    search_res = client.get("/api/foods/search", params={"q": "Photo Berry Bowl"})
+    assert search_res.status_code == 200
+    assert len(search_res.json()) == 1
+    assert search_res.json()[0]["image_url"] == expected_url
+
+    update_res = client.put(f"/api/foods/{food_id}", json={"calories_kcal": 195})
+    assert update_res.status_code == 200
+    assert update_res.json()["image_url"] == expected_url

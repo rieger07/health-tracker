@@ -1,8 +1,10 @@
-import { useEffect, useState } from 'react';
-import type { FormEvent } from 'react';
-import { AlertCircle, Loader2, X } from 'lucide-react';
-import { ApiError, createFood } from '../api/client';
+import { useEffect, useRef, useState } from 'react';
+import type { ChangeEvent, FormEvent } from 'react';
+import { AlertCircle, Camera, ImagePlus, Loader2, Trash2, X } from 'lucide-react';
+import { ApiError, createFood, uploadFoodImage } from '../api/client';
 import type { FoodDetail } from '../api/types';
+import { resizeImageForUpload } from '../utils/imageResize';
+import { FoodThumbnail } from './FoodThumbnail';
 
 export interface CustomFoodModalProps {
   isOpen: boolean;
@@ -65,6 +67,11 @@ export function CustomFoodModal({
   const [allulose, setAllulose] = useState('');
   const [fructose, setFructose] = useState('');
 
+  const cameraInputRef = useRef<HTMLInputElement | null>(null);
+  const uploadInputRef = useRef<HTMLInputElement | null>(null);
+  const [photoFile, setPhotoFile] = useState<File | null>(null);
+  const [photoPreviewUrl, setPhotoPreviewUrl] = useState<string | null>(null);
+
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -92,8 +99,21 @@ export function CustomFoodModal({
     setSugarAlcohols('');
     setAllulose('');
     setFructose('');
+    setPhotoFile(null);
     setError(null);
   }, [isOpen, initialBarcode, initialName]);
+
+  useEffect(() => {
+    if (!photoFile) {
+      setPhotoPreviewUrl(null);
+      return;
+    }
+    const url = URL.createObjectURL(photoFile);
+    setPhotoPreviewUrl(url);
+    return () => {
+      URL.revokeObjectURL(url);
+    };
+  }, [photoFile]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -183,6 +203,16 @@ export function CustomFoodModal({
         sodium_mg: parseOptionalNonNegative(sodium),
         micronutrients: Object.keys(micronutrients).length > 0 ? micronutrients : undefined,
       });
+      if (photoFile) {
+        try {
+          const resized = await resizeImageForUpload(photoFile, 800, 0.82);
+          const uploaded = await uploadFoodImage(created.id, resized);
+          onCreated({ ...created, image_url: uploaded.image_url });
+          return;
+        } catch {
+          // Keep the newly created food even if optional thumbnail upload fails.
+        }
+      }
       onCreated(created);
     } catch (err) {
       if (err instanceof ApiError) {
@@ -243,6 +273,69 @@ export function CustomFoodModal({
             )}
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="sm:col-span-2">
+                <span className={LABEL_CLASS}>Photo (Optional)</span>
+                <div className="flex items-center gap-3 rounded-md border border-zinc-200 bg-zinc-50/70 p-2.5 dark:border-zinc-800 dark:bg-zinc-950/60">
+                  <FoodThumbnail
+                    imageUrl={photoPreviewUrl}
+                    alt={name.trim() || 'Custom food preview'}
+                    size="lg"
+                    kind="food"
+                  />
+                  <div className="flex flex-1 flex-wrap items-center gap-2">
+                    <input
+                      ref={cameraInputRef}
+                      type="file"
+                      accept="image/*"
+                      capture="environment"
+                      className="hidden"
+                      onChange={(e: ChangeEvent<HTMLInputElement>) => {
+                        const file = e.target.files?.[0] ?? null;
+                        if (file) setPhotoFile(file);
+                        e.target.value = '';
+                      }}
+                    />
+                    <input
+                      ref={uploadInputRef}
+                      type="file"
+                      accept="image/*"
+                      className="hidden"
+                      onChange={(e: ChangeEvent<HTMLInputElement>) => {
+                        const file = e.target.files?.[0] ?? null;
+                        if (file) setPhotoFile(file);
+                        e.target.value = '';
+                      }}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => cameraInputRef.current?.click()}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-zinc-300 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                    >
+                      <Camera className="h-3.5 w-3.5" />
+                      <span>Take Photo</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => uploadInputRef.current?.click()}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-zinc-300 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                    >
+                      <ImagePlus className="h-3.5 w-3.5" />
+                      <span>Upload Image</span>
+                    </button>
+                    {photoFile && (
+                      <button
+                        type="button"
+                        onClick={() => setPhotoFile(null)}
+                        className="inline-flex items-center gap-1 rounded-md border border-red-200 bg-red-50 px-2 py-1.5 text-xs font-medium text-red-700 hover:bg-red-100 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        <span>Clear</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
               <div className="sm:col-span-2">
                 <label htmlFor="cf-name" className={LABEL_CLASS}>
                   Name *

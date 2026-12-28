@@ -18,6 +18,8 @@ class RecipeIngredientIn(BaseModel):
 class RecipeCreateIn(BaseModel):
     name: str = Field(min_length=1, max_length=255)
     instructions: str | None = None
+    category: str | None = Field(default=None, max_length=128)
+    tags: list[str] = Field(default_factory=list, max_length=10)
     servings_yield: float = Field(gt=0)
     total_cooked_weight_g: float | None = Field(default=None, gt=0)
     ingredients: list[RecipeIngredientIn] = Field(default_factory=list)
@@ -26,6 +28,8 @@ class RecipeCreateIn(BaseModel):
 class RecipeUpdateIn(BaseModel):
     name: str = Field(min_length=1, max_length=255)
     instructions: str | None = None
+    category: str | None = Field(default=None, max_length=128)
+    tags: list[str] = Field(default_factory=list, max_length=10)
     servings_yield: float = Field(gt=0)
     total_cooked_weight_g: float | None = Field(default=None, gt=0)
     ingredients: list[RecipeIngredientIn] = Field(default_factory=list)
@@ -83,6 +87,9 @@ class RecipeSummary(BaseModel):
     owner_name: str | None = None
     is_owner: bool = True
     name: str
+    category: str | None = None
+    tags: list[str] = Field(default_factory=list)
+    image_url: str | None = None
     servings_yield: float
     total_cooked_weight_g: float | None = None
     ingredient_count: int

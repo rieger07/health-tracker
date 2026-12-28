@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Response, status
+from fastapi import APIRouter, Depends, Query, Response, status
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -26,10 +26,13 @@ router = APIRouter(prefix="/recipes", tags=["recipes"])
 @router.get("/", response_model=list[RecipeSummary])
 @router.get("", response_model=list[RecipeSummary], include_in_schema=False)
 def list_recipes_route(
+    q: str | None = Query(default=None),
+    category: str | None = Query(default=None),
+    tag: str | None = Query(default=None),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> list[RecipeSummary]:
-    return list_recipes(db, current_user)
+    return list_recipes(db, current_user, q=q, category=category, tag=tag)
 
 
 @router.post("/", response_model=RecipeDetail, status_code=status.HTTP_201_CREATED)

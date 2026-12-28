@@ -6,6 +6,7 @@ import type {
   DailySummaryPoint,
   FoodCreateInput,
   FoodDetail,
+  FoodImageOut,
   FoodLogCreateInput,
   FoodLogEntry,
   FoodLogUpdateInput,
@@ -202,6 +203,23 @@ export function deleteFood(foodId: number): Promise<void> {
   return apiFetch<void>(`/api/foods/${foodId}`, { method: 'DELETE' });
 }
 
+export function uploadFoodImage(
+  foodId: number,
+  file: File | Blob,
+  filename = 'thumbnail.jpg',
+): Promise<FoodImageOut> {
+  const formData = new FormData();
+  formData.append('image', file, filename);
+  return apiFetch<FoodImageOut>(`/api/foods/${foodId}/image`, {
+    method: 'POST',
+    body: formData,
+  });
+}
+
+export function deleteFoodImage(foodId: number): Promise<void> {
+  return apiFetch<void>(`/api/foods/${foodId}/image`, { method: 'DELETE' });
+}
+
 // Scanner
 export function lookupBarcode(barcode: string): Promise<BarcodeLookupResult> {
   return apiFetch<BarcodeLookupResult>(`/api/scanner/barcode/${encodeURIComponent(barcode)}`);
@@ -224,8 +242,12 @@ export function extractLabelImage(
 }
 
 // Recipes
-export function fetchRecipes(): Promise<RecipeSummary[]> {
-  return apiFetch<RecipeSummary[]>('/api/recipes');
+export function fetchRecipes(params?: {
+  q?: string;
+  category?: string;
+  tag?: string;
+}): Promise<RecipeSummary[]> {
+  return apiFetch<RecipeSummary[]>(`/api/recipes${buildQuery(params ?? {})}`);
 }
 
 export function fetchRecipe(recipeId: number): Promise<RecipeDetail> {

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import type { FormEvent } from 'react';
+import type { FormEvent, KeyboardEvent } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import {
@@ -16,19 +16,25 @@ import {
   Save,
   Trash2,
   UtensilsCrossed,
+  X,
 } from 'lucide-react';
 import {
   ApiError,
   createFoodLog,
   createRecipe,
+  deleteFoodImage,
   fetchFood,
   fetchRecipe,
   updateRecipe,
+  uploadFoodImage,
 } from '../api/client';
 import type { FoodDetail, MealSlot, RecipeDetail, UnitType } from '../api/types';
 import { FoodPickerModal } from '../components/FoodPickerModal';
+import { FoodThumbnail } from '../components/FoodThumbnail';
 import { FractionInput } from '../components/FractionInput';
+import { ImageUploadControl } from '../components/ImageUploadControl';
 import { formatQuantity } from '../utils/fractions';
+import { resizeImageForUpload } from '../utils/imageResize';
 import { computeScaledMacros, todayIsoDate } from '../utils/units';
 
 interface DraftIngredient {
@@ -81,6 +87,27 @@ const INPUT_CLASS =
 const LABEL_CLASS =
   'mb-1 block text-xs font-medium uppercase tracking-wide text-zinc-600 dark:text-zinc-400';
 
+const RECIPE_CATEGORY_PRESETS = [
+  'Breakfast',
+  'Lunch',
+  'Dinner',
+  'Mains',
+  'Sides',
+  'Snacks',
+  'Desserts',
+  'Soups & Stews',
+  'Salads',
+  'Sauces & Dressings',
+  'Drinks',
+  'Meal Prep',
+];
+
+const MAX_RECIPE_TAGS = 10;
+
+function normalizeTag(raw: string): string {
+  return raw.trim().toLowerCase().replace(/\s+/g, ' ').slice(0, 32);
+}
+
 export function RecipeEditorPage() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
@@ -93,6 +120,10 @@ export function RecipeEditorPage() {
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [name, setName] = useState('');
+  const [category, setCategory] = useState('');
+  const [tags, setTags] = useState<string[]>([]);
+  const [tagInput, setTagInput] = useState('');
+  const [pendingPhotoFile, setPendingPhotoFile] = useState<File | null>(null);
   const [servingsYield, setServingsYield] = useState<number>(4);
   const [totalCookedWeightG, setTotalCookedWeightG] = useState<string>('');
   const [instructions, setInstructions] = useState('');
@@ -126,6 +157,9 @@ export function RecipeEditorPage() {
         if (cancelled) return;
 
         setName(recipe.name);
+        setCategory(recipe.category ?? '');
+        setTags(recipe.tags ?? []);
+        setPendingPhotoFile(null);
         setServingsYield(recipe.servings_yield);
         setTotalCookedWeightG(
           recipe.total_cooked_weight_g !== null && recipe.total_cooked_weight_g !== undefined
@@ -283,6 +317,53 @@ export function RecipeEditorPage() {
     setSaveMessage(null);
   };
 
+  const addTag = (raw: string) => {
+    const normalized = normalizeTag(raw);
+    if (!normalized) return;
+    setTags((prev) => {
+      if (prev.length >= MAX_RECIPE_TAGS || prev.includes(normalized)) return prev;
+      return [...prev, normalized];
+    });
+    setTagInput('');
+  };
+
+  const handleTagKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Enter' || e.key === ',') {
+      e.preventDefault();
+      addTag(tagInput);
+    } else if (e.key === 'Backspace' && !tagInput && tags.length > 0) {
+      setTags((prev) => prev.slice(0, -1));
+    }
+  };
+
+  const removeTag = (tagToRemove: string) => {
+    setTags((prev) => prev.filter((t) => t !== tagToRemove));
+  };
+
+  const handleUploadRecipePhoto = async (blob: Blob) => {
+    if (!savedRecipe) return;
+    const result = await uploadFoodImage(savedRecipe.food_id, blob);
+    setSavedRecipe((prev) => (prev ? { ...prev, image_url: result.image_url } : prev));
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['recipes'] }),
+      queryClient.invalidateQueries({ queryKey: ['recipe', savedRecipe.id] }),
+      queryClient.invalidateQueries({ queryKey: ['food-search'] }),
+      queryClient.invalidateQueries({ queryKey: ['diary'] }),
+    ]);
+  };
+
+  const handleRemoveRecipePhoto = async () => {
+    if (!savedRecipe) return;
+    await deleteFoodImage(savedRecipe.food_id);
+    setSavedRecipe((prev) => (prev ? { ...prev, image_url: null } : prev));
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['recipes'] }),
+      queryClient.invalidateQueries({ queryKey: ['recipe', savedRecipe.id] }),
+      queryClient.invalidateQueries({ queryKey: ['food-search'] }),
+      queryClient.invalidateQueries({ queryKey: ['diary'] }),
+    ]);
+  };
+
   const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     setSaveError(null);
@@ -315,8 +396,17 @@ export function RecipeEditorPage() {
 
     setSaving(true);
     try {
+      const finalTags = tagInput.trim()
+        ? Array.from(new Set([...tags, normalizeTag(tagInput)].filter(Boolean))).slice(
+            0,
+            MAX_RECIPE_TAGS,
+          )
+        : tags;
+
       const payload = {
         name: trimmedName,
+        category: category.trim() || null,
+        tags: finalTags,
         instructions: instructions.trim() || null,
         servings_yield: servingsYield,
         total_cooked_weight_g: cookedWeight,
@@ -328,16 +418,33 @@ export function RecipeEditorPage() {
         })),
       };
 
-      const saved =
+      let saved =
         isEditing && parsedId !== null
           ? await updateRecipe(parsedId, payload)
           : await createRecipe(payload);
 
+      if (!isEditing && pendingPhotoFile) {
+        try {
+          const resized = await resizeImageForUpload(pendingPhotoFile, 800, 0.82);
+          const uploaded = await uploadFoodImage(saved.food_id, resized);
+          saved = { ...saved, image_url: uploaded.image_url };
+          setPendingPhotoFile(null);
+        } catch (uploadErr) {
+          setSaveError(
+            `Recipe saved, but photo upload failed: ${getErrorMessage(uploadErr, 'Upload error.')}`,
+          );
+        }
+      }
+
+      setTags(finalTags);
+      setTagInput('');
       setSavedRecipe(saved);
       setSaveMessage('Recipe saved.');
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['recipes'] }),
         queryClient.invalidateQueries({ queryKey: ['foods'] }),
+        queryClient.invalidateQueries({ queryKey: ['food-search'] }),
+        queryClient.invalidateQueries({ queryKey: ['diary'] }),
       ]);
 
       if (!isEditing) {
@@ -388,6 +495,8 @@ export function RecipeEditorPage() {
     try {
       const created = await createRecipe({
         name: `${savedRecipe.name} (Copy)`,
+        category: savedRecipe.category ?? null,
+        tags: savedRecipe.tags ?? [],
         instructions: savedRecipe.instructions,
         servings_yield: savedRecipe.servings_yield,
         total_cooked_weight_g: savedRecipe.total_cooked_weight_g,
@@ -456,10 +565,27 @@ export function RecipeEditorPage() {
               <h1 className="text-xl font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
                 {savedRecipe.name}
               </h1>
+              {savedRecipe.category && (
+                <span className="rounded-sm border border-zinc-200 bg-zinc-100 px-2 py-0.5 text-xs font-medium text-zinc-700 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300">
+                  {savedRecipe.category}
+                </span>
+              )}
               <span className="rounded-sm border border-sky-200 bg-sky-50 px-2 py-0.5 text-xs font-medium text-sky-700 dark:border-sky-800/70 dark:bg-sky-950/60 dark:text-sky-300">
                 {savedRecipe.owner_name ? `Shared by ${savedRecipe.owner_name}` : 'Shared'}
               </span>
             </div>
+            {(savedRecipe.tags?.length ?? 0) > 0 && (
+              <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                {savedRecipe.tags?.map((tag) => (
+                  <span
+                    key={tag}
+                    className="rounded-full border border-zinc-200 bg-zinc-50 px-2 py-0.5 text-[11px] font-medium text-zinc-600 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-400"
+                  >
+                    #{tag}
+                  </span>
+                ))}
+              </div>
+            )}
             <p className="text-xs text-zinc-500 dark:text-zinc-400">
               <span className="tabular-nums">{formatQuantity(savedRecipe.servings_yield)}</span>{' '}
               {savedRecipe.servings_yield === 1 ? 'serving' : 'servings'}
@@ -483,6 +609,18 @@ export function RecipeEditorPage() {
             <span>Duplicate to My Recipes</span>
           </button>
         </div>
+
+        {savedRecipe.image_url && (
+          <div className="overflow-hidden rounded-lg border border-zinc-200 dark:border-zinc-800">
+            <FoodThumbnail
+              imageUrl={savedRecipe.image_url}
+              alt={savedRecipe.name}
+              size="banner"
+              kind="recipe"
+              className="rounded-lg"
+            />
+          </div>
+        )}
 
         {saveError && (
           <div
@@ -765,6 +903,95 @@ export function RecipeEditorPage() {
               placeholder="e.g., High-Protein Turkey Chili"
               className={INPUT_CLASS}
             />
+          </div>
+
+          <div>
+            <label htmlFor="recipe-category" className={LABEL_CLASS}>
+              Category
+            </label>
+            <input
+              id="recipe-category"
+              type="text"
+              list="recipe-category-presets"
+              value={category}
+              onChange={(e) => setCategory(e.target.value)}
+              placeholder="e.g., Dinner, Meal Prep, Desserts"
+              className={INPUT_CLASS}
+            />
+            <datalist id="recipe-category-presets">
+              {RECIPE_CATEGORY_PRESETS.map((preset) => (
+                <option key={preset} value={preset} />
+              ))}
+            </datalist>
+          </div>
+
+          <div>
+            <label htmlFor="recipe-tags" className={LABEL_CLASS}>
+              Tags ({tags.length}/{MAX_RECIPE_TAGS})
+            </label>
+            <div className="flex flex-wrap items-center gap-1.5 rounded-md border border-zinc-300 bg-white px-2.5 py-1.5 focus-within:border-emerald-600 focus-within:ring-2 focus-within:ring-emerald-600/20 dark:border-zinc-700 dark:bg-zinc-950 dark:focus-within:border-emerald-500">
+              {tags.map((tag) => (
+                <span
+                  key={tag}
+                  className="inline-flex items-center gap-1 rounded-full border border-emerald-600/30 bg-emerald-50 px-2 py-0.5 text-xs font-medium text-emerald-800 dark:border-emerald-500/30 dark:bg-emerald-950/60 dark:text-emerald-300"
+                >
+                  <span>#{tag}</span>
+                  <button
+                    type="button"
+                    onClick={() => removeTag(tag)}
+                    aria-label={`Remove tag ${tag}`}
+                    className="rounded-full hover:text-emerald-950 dark:hover:text-emerald-100"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </span>
+              ))}
+              {tags.length < MAX_RECIPE_TAGS && (
+                <input
+                  id="recipe-tags"
+                  type="text"
+                  value={tagInput}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (val.includes(',')) {
+                      const parts = val.split(',');
+                      for (const part of parts.slice(0, -1)) {
+                        addTag(part);
+                      }
+                      setTagInput(parts[parts.length - 1]);
+                    } else {
+                      setTagInput(val);
+                    }
+                  }}
+                  onKeyDown={handleTagKeyDown}
+                  onBlur={() => {
+                    if (tagInput.trim()) addTag(tagInput);
+                  }}
+                  placeholder={tags.length === 0 ? 'Add tag, press Enter or comma' : 'Add tag…'}
+                  className="min-w-[8rem] flex-1 bg-transparent py-0.5 text-sm text-zinc-900 placeholder:text-zinc-400 focus:outline-none dark:text-zinc-100 dark:placeholder:text-zinc-600"
+                />
+              )}
+            </div>
+          </div>
+
+          <div className="sm:col-span-2">
+            <span className={LABEL_CLASS}>Recipe Photo</span>
+            {savedRecipe && isEditing ? (
+              <ImageUploadControl
+                imageUrl={savedRecipe.image_url}
+                alt={name || savedRecipe.name}
+                kind="recipe"
+                onUpload={handleUploadRecipePhoto}
+                onRemove={handleRemoveRecipePhoto}
+              />
+            ) : (
+              <ImageUploadControl
+                imageUrl={null}
+                alt={name || 'New recipe'}
+                kind="recipe"
+                onFileSelect={setPendingPhotoFile}
+              />
+            )}
           </div>
 
           <div>

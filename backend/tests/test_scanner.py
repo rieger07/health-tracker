@@ -237,6 +237,85 @@ def test_barcode_shared_override_priority_and_owner_name(
     assert body["food"]["owner_name"] is None
 
 
+def test_barcode_lookup_includes_image_url_for_own_and_shared_food(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    from app.services.auth import hash_password
+    from app.services.images import save_food_image
+
+    alice_res = client.post(
+        "/api/auth/register",
+        json={
+            "email": "alice_img@example.com",
+            "display_name": "Alice",
+            "password": "strongpassword123",
+        },
+    )
+    assert alice_res.status_code == 201, alice_res.text
+    alice = db_session.query(User).filter(User.email == "alice_img@example.com").one()
+
+    bob = User(
+        email="bob_img@example.com",
+        display_name="Bob",
+        password_hash=hash_password("strongpassword123"),
+        is_admin=False,
+        unit_system="imperial",
+    )
+    db_session.add(bob)
+    db_session.commit()
+    db_session.refresh(bob)
+
+    alice_food = Food(
+        owner_user_id=alice.id,
+        source="custom",
+        name="Alice Oat Milk",
+        brand="OatCo",
+        barcode="011223344556",
+        basis_unit="g",
+        basis_amount=100.0,
+        calories_kcal=45.0,
+        protein_g=1.0,
+        carbs_g=7.0,
+        fat_g=1.5,
+        is_archived=False,
+    )
+    db_session.add(alice_food)
+    db_session.flush()
+    sync_food_fts(db_session, alice_food)
+    db_session.commit()
+
+    jpeg_bytes = b"\xff\xd8\xff\xe0" + b"\x00" * 32
+    alice_img = save_food_image(db_session, alice_food, alice, jpeg_bytes)
+    expected_alice_url = f"/api/images/{alice_img.filename}"
+
+    # Alice sees her own uploaded thumbnail on barcode lookup.
+    alice_lookup = client.get("/api/scanner/barcode/011223344556")
+    assert alice_lookup.status_code == 200
+    assert alice_lookup.json()["food"]["image_url"] == expected_alice_url
+
+    # Alice shares with Bob -> Bob sees Alice's override and thumbnail.
+    db_session.add(UserShare(owner_user_id=alice.id, shared_with_user_id=bob.id))
+    db_session.commit()
+
+    client.cookies.clear()
+    client.cookies.set(settings.COOKIE_NAME, create_access_token(bob.id))
+
+    bob_shared_lookup = client.get("/api/scanner/barcode/011223344556")
+    assert bob_shared_lookup.status_code == 200
+    shared_food = bob_shared_lookup.json()["food"]
+    assert shared_food["id"] == alice_food.id
+    assert shared_food["owner_name"] == "Alice"
+    assert shared_food["image_url"] == expected_alice_url
+
+    # Bob uploads his own personal thumbnail on the shared food -> Bob sees his own.
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+    bob_img = save_food_image(db_session, alice_food, bob, png_bytes)
+    bob_override_lookup = client.get("/api/scanner/barcode/011223344556")
+    assert bob_override_lookup.status_code == 200
+    assert bob_override_lookup.json()["food"]["image_url"] == f"/api/images/{bob_img.filename}"
+
+
 def test_barcode_off_v2_fetch_conversion_portions_and_caching(
     auth_client,
     db_session: Session,

@@ -35,6 +35,7 @@ class FoodLogEntry(BaseModel):
     meal_slot: str
     food_id: int | None = None
     food_name_snapshot: str
+    image_url: str | None = None
     quantity: float
     unit_label: str
     resolved_grams: float | None = None
