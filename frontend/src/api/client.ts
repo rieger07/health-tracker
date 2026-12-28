@@ -1,0 +1,314 @@
+import type {
+  AppConfig,
+  BarcodeLookupResult,
+  ChangePasswordInput,
+  DailyDiaryOut,
+  DailySummaryPoint,
+  FoodCreateInput,
+  FoodDetail,
+  FoodLogCreateInput,
+  FoodLogEntry,
+  FoodLogUpdateInput,
+  FoodSource,
+  FoodSummary,
+  LabelExtractionDraft,
+  LoginInput,
+  MealSlot,
+  RecipeDetail,
+  RecipeSummary,
+  RecipeWriteInput,
+  RegisterInput,
+  UpdateProfileInput,
+  UsdaImportStatus,
+  User,
+  UserGoals,
+  WeightCreateInput,
+  WeightEntry,
+  WeightHistoryOut,
+} from './types';
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly detail: string;
+
+  constructor(status: number, detail: string) {
+    super(detail);
+    this.name = 'ApiError';
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
+function buildQuery(params: Record<string, string | number | boolean | undefined | null>): string {
+  const sp = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null && value !== '') {
+      sp.set(key, String(value));
+    }
+  }
+  const qs = sp.toString();
+  return qs ? `?${qs}` : '';
+}
+
+function extractErrorDetail(payload: unknown, fallback: string): string {
+  if (payload && typeof payload === 'object') {
+    const obj = payload as Record<string, unknown>;
+    if (typeof obj.detail === 'string') {
+      return obj.detail;
+    }
+    if (Array.isArray(obj.detail) && obj.detail.length > 0) {
+      const first = obj.detail[0] as Record<string, unknown> | string;
+      if (typeof first === 'string') return first;
+      if (first && typeof first.msg === 'string') return first.msg;
+    }
+    if (typeof obj.message === 'string') {
+      return obj.message;
+    }
+  }
+  return fallback;
+}
+
+export async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const isFormData = typeof FormData !== 'undefined' && options.body instanceof FormData;
+  const headers = new Headers(options.headers);
+
+  if (!isFormData && options.body !== undefined && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  if (!headers.has('Accept')) {
+    headers.set('Accept', 'application/json');
+  }
+
+  const response = await fetch(path, {
+    ...options,
+    credentials: 'include',
+    headers,
+  });
+
+  if (!response.ok) {
+    let detail = response.statusText || `Request failed (${response.status})`;
+    const text = await response.text();
+    if (text) {
+      try {
+        const parsed: unknown = JSON.parse(text);
+        detail = extractErrorDetail(parsed, detail);
+      } catch {
+        detail = text;
+      }
+    }
+    throw new ApiError(response.status, detail);
+  }
+
+  if (response.status === 204) {
+    return undefined as T;
+  }
+
+  const text = await response.text();
+  if (!text) {
+    return undefined as T;
+  }
+
+  return JSON.parse(text) as T;
+}
+
+// Config
+export function fetchAppConfig(): Promise<AppConfig> {
+  return apiFetch<AppConfig>('/api/config');
+}
+
+// Auth
+export function fetchCurrentUser(): Promise<User> {
+  return apiFetch<User>('/api/auth/me');
+}
+
+export function loginUser(input: LoginInput): Promise<User> {
+  return apiFetch<User>('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export function registerUser(input: RegisterInput): Promise<User> {
+  return apiFetch<User>('/api/auth/register', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export function logoutUser(): Promise<void> {
+  return apiFetch<void>('/api/auth/logout', { method: 'POST' });
+}
+
+export function updateProfile(input: UpdateProfileInput): Promise<User> {
+  return apiFetch<User>('/api/auth/me', {
+    method: 'PATCH',
+    body: JSON.stringify(input),
+  });
+}
+
+export function changePassword(input: ChangePasswordInput): Promise<void> {
+  return apiFetch<void>('/api/auth/password', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+// Goals
+export function fetchGoals(): Promise<UserGoals> {
+  return apiFetch<UserGoals>('/api/goals');
+}
+
+export function updateGoals(input: Omit<UserGoals, 'id' | 'effective_from'>): Promise<UserGoals> {
+  return apiFetch<UserGoals>('/api/goals', {
+    method: 'PUT',
+    body: JSON.stringify(input),
+  });
+}
+
+// Foods
+export interface FoodSearchParams {
+  q?: string;
+  source?: FoodSource;
+  limit?: number;
+}
+
+export function searchFoods(params: FoodSearchParams = {}): Promise<FoodSummary[]> {
+  return apiFetch<FoodSummary[]>(`/api/foods/search${buildQuery({ ...params })}`);
+}
+
+export function fetchFood(foodId: number): Promise<FoodDetail> {
+  return apiFetch<FoodDetail>(`/api/foods/${foodId}`);
+}
+
+export function createFood(input: FoodCreateInput): Promise<FoodDetail> {
+  return apiFetch<FoodDetail>('/api/foods', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export function updateFood(foodId: number, input: Partial<FoodCreateInput>): Promise<FoodDetail> {
+  return apiFetch<FoodDetail>(`/api/foods/${foodId}`, {
+    method: 'PUT',
+    body: JSON.stringify(input),
+  });
+}
+
+export function deleteFood(foodId: number): Promise<void> {
+  return apiFetch<void>(`/api/foods/${foodId}`, { method: 'DELETE' });
+}
+
+// Scanner
+export function lookupBarcode(barcode: string): Promise<BarcodeLookupResult> {
+  return apiFetch<BarcodeLookupResult>(`/api/scanner/barcode/${encodeURIComponent(barcode)}`);
+}
+
+export function extractLabelImage(
+  file: File | Blob,
+  filename = 'label.jpg',
+  barcode?: string | null,
+): Promise<LabelExtractionDraft> {
+  const formData = new FormData();
+  formData.append('image', file, filename);
+  if (barcode) {
+    formData.append('barcode', barcode);
+  }
+  return apiFetch<LabelExtractionDraft>('/api/scanner/label', {
+    method: 'POST',
+    body: formData,
+  });
+}
+
+// Recipes
+export function fetchRecipes(): Promise<RecipeSummary[]> {
+  return apiFetch<RecipeSummary[]>('/api/recipes');
+}
+
+export function fetchRecipe(recipeId: number): Promise<RecipeDetail> {
+  return apiFetch<RecipeDetail>(`/api/recipes/${recipeId}`);
+}
+
+export function createRecipe(input: RecipeWriteInput): Promise<RecipeDetail> {
+  return apiFetch<RecipeDetail>('/api/recipes', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export function updateRecipe(recipeId: number, input: RecipeWriteInput): Promise<RecipeDetail> {
+  return apiFetch<RecipeDetail>(`/api/recipes/${recipeId}`, {
+    method: 'PUT',
+    body: JSON.stringify(input),
+  });
+}
+
+export function deleteRecipe(recipeId: number): Promise<void> {
+  return apiFetch<void>(`/api/recipes/${recipeId}`, { method: 'DELETE' });
+}
+
+// Food Logs
+export function fetchDailyDiary(date: string): Promise<DailyDiaryOut> {
+  return apiFetch<DailyDiaryOut>(`/api/logs${buildQuery({ date })}`);
+}
+
+export function createFoodLog(input: FoodLogCreateInput): Promise<FoodLogEntry> {
+  return apiFetch<FoodLogEntry>('/api/logs', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export function updateFoodLog(logId: number, input: FoodLogUpdateInput): Promise<FoodLogEntry> {
+  return apiFetch<FoodLogEntry>(`/api/logs/${logId}`, {
+    method: 'PATCH',
+    body: JSON.stringify(input),
+  });
+}
+
+export function deleteFoodLog(logId: number): Promise<void> {
+  return apiFetch<void>(`/api/logs/${logId}`, { method: 'DELETE' });
+}
+
+export interface CopyDayInput {
+  source_date: string;
+  target_date: string;
+  meal_slots?: MealSlot[];
+}
+
+export function copyDiaryDay(input: CopyDayInput): Promise<{ copied_count: number }> {
+  return apiFetch<{ copied_count: number }>('/api/logs/copy-day', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export function fetchLogsSummary(days = 30): Promise<DailySummaryPoint[]> {
+  return apiFetch<DailySummaryPoint[]>(`/api/logs/summary${buildQuery({ days })}`);
+}
+
+// Weight
+export function fetchWeightHistory(days = 90): Promise<WeightHistoryOut> {
+  return apiFetch<WeightHistoryOut>(`/api/weight${buildQuery({ days })}`);
+}
+
+export function createWeightEntry(input: WeightCreateInput): Promise<WeightEntry> {
+  return apiFetch<WeightEntry>('/api/weight', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export function deleteWeightEntry(entryId: number): Promise<void> {
+  return apiFetch<void>(`/api/weight/${entryId}`, { method: 'DELETE' });
+}
+
+// Admin
+export function fetchUsdaImportStatus(): Promise<UsdaImportStatus> {
+  return apiFetch<UsdaImportStatus>('/api/admin/import-usda/status');
+}
+
+export function startUsdaImport(): Promise<UsdaImportStatus> {
+  return apiFetch<UsdaImportStatus>('/api/admin/import-usda', {
+    method: 'POST',
+  });
+}

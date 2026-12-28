@@ -1,0 +1,727 @@
+from __future__ import annotations
+
+from datetime import date, timedelta
+
+import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
+from app.models.food import Food, FoodNutrient, FoodPortion, Nutrient
+from app.models.log import FoodLog
+from app.services.recipes import LB_TO_G, OZ_TO_G, resolve_food_unit
+
+
+def _seed_nutrients(db: Session) -> dict[str, Nutrient]:
+    items = [
+        Nutrient(
+            key="calcium",
+            name="Calcium",
+            unit="mg",
+            category="mineral",
+            usda_nutrient_id=1087,
+            fda_daily_value=1300.0,
+        ),
+        Nutrient(
+            key="iron",
+            name="Iron",
+            unit="mg",
+            category="mineral",
+            usda_nutrient_id=1089,
+            fda_daily_value=18.0,
+        ),
+        Nutrient(
+            key="vitamin_d",
+            name="Vitamin D",
+            unit="ug",
+            category="vitamin",
+            usda_nutrient_id=1114,
+            fda_daily_value=20.0,
+        ),
+    ]
+    for n in items:
+        db.add(n)
+    db.commit()
+    return {n.key: n for n in items}
+
+
+def _create_global_food(
+    db: Session,
+    *,
+    name: str,
+    basis_unit: str = "g",
+    basis_amount: float = 100.0,
+    serving_size_g: float | None = None,
+    package_weight_g: float | None = None,
+    servings_per_package: float | None = None,
+    calories_kcal: float = 0.0,
+    protein_g: float = 0.0,
+    carbs_g: float = 0.0,
+    fat_g: float = 0.0,
+    fiber_g: float | None = None,
+    sodium_mg: float | None = None,
+    portions: list[dict] | None = None,
+    nutrients: dict[Nutrient, float] | None = None,
+) -> Food:
+    food = Food(
+        owner_user_id=None,
+        source="usda_foundation",
+        name=name,
+        basis_unit=basis_unit,
+        basis_amount=basis_amount,
+        serving_size_g=serving_size_g,
+        package_weight_g=package_weight_g,
+        servings_per_package=servings_per_package,
+        calories_kcal=calories_kcal,
+        protein_g=protein_g,
+        carbs_g=carbs_g,
+        fat_g=fat_g,
+        fiber_g=fiber_g,
+        sodium_mg=sodium_mg,
+    )
+    db.add(food)
+    db.flush()
+
+    for p in portions or []:
+        db.add(
+            FoodPortion(
+                food_id=food.id,
+                label=p["label"],
+                gram_weight=p.get("gram_weight"),
+                serving_multiplier=p.get("serving_multiplier"),
+                is_default=p.get("is_default", False),
+            )
+        )
+
+    for nutrient, amount in (nutrients or {}).items():
+        db.add(
+            FoodNutrient(
+                food_id=food.id,
+                nutrient_id=nutrient.id,
+                amount_per_basis=amount,
+            )
+        )
+
+    db.commit()
+    db.refresh(food)
+    return food
+
+
+def test_unit_resolution_conversions_and_errors(db_session: Session) -> None:
+    pasta = _create_global_food(
+        db_session,
+        name="Pasta Dry",
+        basis_unit="g",
+        basis_amount=100.0,
+        serving_size_g=56.0,
+        package_weight_g=454.0,
+        servings_per_package=8.0,
+        calories_kcal=350.0,
+    )
+    no_pkg = _create_global_food(
+        db_session,
+        name="Plain Apple",
+        basis_unit="g",
+        basis_amount=100.0,
+        calories_kcal=52.0,
+    )
+    serving_food = _create_global_food(
+        db_session,
+        name="Protein Bar",
+        basis_unit="serving",
+        basis_amount=1.0,
+        servings_per_package=12.0,
+        calories_kcal=200.0,
+        portions=[
+            {"label": "half bar", "serving_multiplier": 0.5, "is_default": False},
+        ],
+    )
+
+    grams, factor, label = resolve_food_unit(db_session, pasta, 2.0, "oz", None)
+    assert grams == pytest.approx(2.0 * OZ_TO_G)
+    assert factor == pytest.approx((2.0 * OZ_TO_G) / 100.0)
+    assert label == "2 oz"
+
+    grams, factor, label = resolve_food_unit(db_session, pasta, 1.0, "lb", None)
+    assert grams == pytest.approx(LB_TO_G)
+    assert factor == pytest.approx(LB_TO_G / 100.0)
+    assert label == "1 lb"
+
+    grams, factor, label = resolve_food_unit(db_session, pasta, 0.5, "package", None)
+    assert grams == pytest.approx(227.0)
+    assert factor == pytest.approx(2.27)
+    assert label == "0.5 packages"
+
+    grams, factor, label = resolve_food_unit(db_session, serving_food, 1.0, "package", None)
+    assert grams is None
+    assert factor == pytest.approx(12.0)
+    assert label == "1 package"
+
+    half_bar_id = serving_food.portions[0].id
+    grams, factor, label = resolve_food_unit(db_session, serving_food, 3.0, "portion", half_bar_id)
+    assert grams is None
+    assert factor == pytest.approx(1.5)
+    assert label == "3 × half bar"
+
+    with pytest.raises(HTTPException) as exc:
+        resolve_food_unit(db_session, no_pkg, 1.0, "package", None)
+    assert exc.value.status_code == 400
+
+    with pytest.raises(HTTPException) as exc:
+        resolve_food_unit(db_session, no_pkg, 1.0, "serving", None)
+    assert exc.value.status_code == 400
+
+    with pytest.raises(HTTPException) as exc:
+        resolve_food_unit(db_session, pasta, 1.0, "portion", half_bar_id)
+    assert exc.value.status_code == 400
+
+
+def test_mac_and_cheese_recipe_fractions_and_micronutrients(
+    auth_client, db_session: Session
+) -> None:
+    client = auth_client()
+    nutrients = _seed_nutrients(db_session)
+
+    # 0.5 package of 454g = 227g (factor 2.27)
+    pasta = _create_global_food(
+        db_session,
+        name="Elbow Macaroni",
+        package_weight_g=454.0,
+        servings_per_package=8.0,
+        serving_size_g=56.75,
+        calories_kcal=370.0,
+        protein_g=13.0,
+        carbs_g=74.0,
+        fat_g=1.5,
+        fiber_g=3.2,
+        sodium_mg=6.0,
+        nutrients={nutrients["iron"]: 3.3},
+    )
+    # 115g cheddar cheese (factor 1.15)
+    cheddar = _create_global_food(
+        db_session,
+        name="Cheddar Cheese",
+        calories_kcal=403.0,
+        protein_g=25.0,
+        carbs_g=1.3,
+        fat_g=33.0,
+        sodium_mg=621.0,
+        nutrients={
+            nutrients["calcium"]: 721.0,
+            nutrients["vitamin_d"]: 0.6,
+        },
+    )
+    # 1 portion ("1 cup" = 244g, factor 2.44)
+    milk = _create_global_food(
+        db_session,
+        name="Whole Milk",
+        calories_kcal=61.0,
+        protein_g=3.2,
+        carbs_g=4.8,
+        fat_g=3.3,
+        sodium_mg=43.0,
+        portions=[{"label": "1 cup", "gram_weight": 244.0, "is_default": True}],
+        nutrients={
+            nutrients["calcium"]: 113.0,
+            nutrients["vitamin_d"]: 1.3,
+        },
+    )
+    cup_id = milk.portions[0].id
+
+    resp = client.post(
+        "/api/recipes",
+        json={
+            "name": "Mac and Cheese",
+            "instructions": "Boil pasta, melt cheese with milk.",
+            "servings_yield": 4,
+            "ingredients": [
+                {"ingredient_food_id": pasta.id, "quantity": 0.5, "unit_type": "package"},
+                {"ingredient_food_id": cheddar.id, "quantity": 115, "unit_type": "g"},
+                {
+                    "ingredient_food_id": milk.id,
+                    "quantity": 1,
+                    "unit_type": "portion",
+                    "portion_id": cup_id,
+                },
+            ],
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    data = resp.json()
+
+    expected_kcal = 2.27 * 370.0 + 1.15 * 403.0 + 2.44 * 61.0
+    expected_protein = 2.27 * 13.0 + 1.15 * 25.0 + 2.44 * 3.2
+    expected_carbs = 2.27 * 74.0 + 1.15 * 1.3 + 2.44 * 4.8
+    expected_fat = 2.27 * 1.5 + 1.15 * 33.0 + 2.44 * 3.3
+    expected_fiber = 2.27 * 3.2
+    expected_sodium = 2.27 * 6.0 + 1.15 * 621.0 + 2.44 * 43.0
+    expected_calcium = 1.15 * 721.0 + 2.44 * 113.0
+    expected_iron = 2.27 * 3.3
+    expected_vit_d = 1.15 * 0.6 + 2.44 * 1.3
+
+    assert data["total_macros"]["calories_kcal"] == pytest.approx(expected_kcal)
+    assert data["total_macros"]["protein_g"] == pytest.approx(expected_protein)
+    assert data["total_macros"]["carbs_g"] == pytest.approx(expected_carbs)
+    assert data["total_macros"]["fat_g"] == pytest.approx(expected_fat)
+    assert data["total_macros"]["fiber_g"] == pytest.approx(expected_fiber)
+    assert data["total_macros"]["sodium_mg"] == pytest.approx(expected_sodium)
+
+    assert data["per_serving"]["calories_kcal"] == pytest.approx(expected_kcal / 4.0)
+    assert data["per_serving"]["protein_g"] == pytest.approx(expected_protein / 4.0)
+    assert data["per_serving"]["carbs_g"] == pytest.approx(expected_carbs / 4.0)
+    assert data["per_serving"]["fat_g"] == pytest.approx(expected_fat / 4.0)
+
+    total_micros = {m["key"]: m for m in data["micronutrients_total"]}
+    serving_micros = {m["key"]: m for m in data["micronutrients_per_serving"]}
+    assert total_micros["calcium"]["amount"] == pytest.approx(expected_calcium)
+    assert total_micros["iron"]["amount"] == pytest.approx(expected_iron)
+    assert total_micros["vitamin_d"]["amount"] == pytest.approx(expected_vit_d)
+    assert serving_micros["calcium"]["amount"] == pytest.approx(expected_calcium / 4.0)
+    assert serving_micros["calcium"]["percent_dv"] == pytest.approx(
+        ((expected_calcium / 4.0) / 1300.0) * 100.0, abs=0.05
+    )
+
+    assert data["basis_unit"] == "serving"
+    assert data["basis_amount"] == 1.0
+    fts_hits = db_session.execute(
+        text("SELECT food_id FROM foods_fts WHERE food_id = :fid"),
+        {"fid": data["food_id"]},
+    ).all()
+    assert len(fts_hits) == 1
+
+    # Soft delete archives backing food and removes from FTS and list.
+    del_resp = client.delete(f"/api/recipes/{data['id']}")
+    assert del_resp.status_code == 204
+
+    list_resp = client.get("/api/recipes")
+    assert list_resp.status_code == 200
+    assert list_resp.json() == []
+
+    fts_after = db_session.execute(
+        text("SELECT food_id FROM foods_fts WHERE food_id = :fid"),
+        {"fid": data["food_id"]},
+    ).all()
+    assert fts_after == []
+
+    archived_food = db_session.get(Food, data["food_id"])
+    assert archived_food is not None and archived_food.is_archived is True
+
+
+def test_nested_recipe_recalculation_and_cycle_detection(
+    auth_client, db_session: Session
+) -> None:
+    client = auth_client()
+    tomato = _create_global_food(
+        db_session,
+        name="Crushed Tomato",
+        calories_kcal=30.0,
+        protein_g=1.0,
+        carbs_g=6.0,
+        fat_g=0.2,
+    )
+    pasta = _create_global_food(
+        db_session,
+        name="Spaghetti",
+        calories_kcal=360.0,
+        protein_g=12.0,
+        carbs_g=72.0,
+        fat_g=1.5,
+    )
+
+    # Recipe B: Marinara Sauce (2 servings, 200g tomato = 60 kcal total, 30 kcal/serving)
+    b_resp = client.post(
+        "/api/recipes",
+        json={
+            "name": "Marinara Sauce",
+            "servings_yield": 2,
+            "ingredients": [
+                {"ingredient_food_id": tomato.id, "quantity": 200, "unit_type": "g"}
+            ],
+        },
+    )
+    assert b_resp.status_code == 201
+    b = b_resp.json()
+    assert b["per_serving"]["calories_kcal"] == pytest.approx(30.0)
+
+    # Recipe A: Pasta with Marinara (1 serving = 100g pasta + 1 serving of B)
+    a_resp = client.post(
+        "/api/recipes",
+        json={
+            "name": "Pasta with Marinara",
+            "servings_yield": 1,
+            "ingredients": [
+                {"ingredient_food_id": pasta.id, "quantity": 100, "unit_type": "g"},
+                {"ingredient_food_id": b["food_id"], "quantity": 1, "unit_type": "serving"},
+            ],
+        },
+    )
+    assert a_resp.status_code == 201
+    a = a_resp.json()
+    assert a["per_serving"]["calories_kcal"] == pytest.approx(390.0)
+
+    # Update Recipe B to 400g tomato (120 kcal total, 60 kcal/serving) -> A auto-recalculates to 420 kcal.
+    b_upd = client.put(
+        f"/api/recipes/{b['id']}",
+        json={
+            "name": "Marinara Sauce",
+            "servings_yield": 2,
+            "ingredients": [
+                {"ingredient_food_id": tomato.id, "quantity": 400, "unit_type": "g"}
+            ],
+        },
+    )
+    assert b_upd.status_code == 200
+    assert b_upd.json()["per_serving"]["calories_kcal"] == pytest.approx(60.0)
+
+    a_after = client.get(f"/api/recipes/{a['id']}")
+    assert a_after.status_code == 200
+    assert a_after.json()["per_serving"]["calories_kcal"] == pytest.approx(420.0)
+
+    # Cycle detection: updating B to include A must return 400.
+    cycle_resp = client.put(
+        f"/api/recipes/{b['id']}",
+        json={
+            "name": "Marinara Sauce",
+            "servings_yield": 2,
+            "ingredients": [
+                {"ingredient_food_id": a["food_id"], "quantity": 1, "unit_type": "serving"}
+            ],
+        },
+    )
+    assert cycle_resp.status_code == 400
+    assert "circular" in cycle_resp.json()["detail"].lower()
+
+    # Self-reference cycle must also return 400.
+    self_cycle = client.put(
+        f"/api/recipes/{b['id']}",
+        json={
+            "name": "Marinara Sauce",
+            "servings_yield": 2,
+            "ingredients": [
+                {"ingredient_food_id": b["food_id"], "quantity": 1, "unit_type": "serving"}
+            ],
+        },
+    )
+    assert self_cycle.status_code == 400
+
+
+def test_cooked_weight_recipe_logged_by_grams_and_servings(
+    auth_client, db_session: Session
+) -> None:
+    client = auth_client()
+    rice = _create_global_food(
+        db_session,
+        name="Dry Rice",
+        calories_kcal=360.0,
+        protein_g=7.0,
+        carbs_g=80.0,
+        fat_g=0.6,
+    )
+    # 200g dry rice = 720 kcal; cooked weight = 600g; yield = 4 servings (150g/serving = 180 kcal)
+    r_resp = client.post(
+        "/api/recipes",
+        json={
+            "name": "Cooked Rice Pot",
+            "servings_yield": 4,
+            "total_cooked_weight_g": 600,
+            "ingredients": [
+                {"ingredient_food_id": rice.id, "quantity": 200, "unit_type": "g"}
+            ],
+        },
+    )
+    assert r_resp.status_code == 201
+    r = r_resp.json()
+    assert r["basis_unit"] == "g"
+    assert r["basis_amount"] == 100.0
+    assert r["serving_size_g"] == pytest.approx(150.0)
+
+    today = date.today().isoformat()
+    log_g = client.post(
+        "/api/logs",
+        json={
+            "log_date": today,
+            "meal_slot": "lunch",
+            "food_id": r["food_id"],
+            "quantity": 150,
+            "unit_type": "g",
+        },
+    )
+    assert log_g.status_code == 201
+    assert log_g.json()["calories_kcal"] == pytest.approx(180.0)
+    assert log_g.json()["resolved_grams"] == pytest.approx(150.0)
+
+    log_s = client.post(
+        "/api/logs",
+        json={
+            "log_date": today,
+            "meal_slot": "dinner",
+            "food_id": r["food_id"],
+            "quantity": 1,
+            "unit_type": "serving",
+        },
+    )
+    assert log_s.status_code == 201
+    assert log_s.json()["calories_kcal"] == pytest.approx(180.0)
+    assert log_s.json()["resolved_grams"] == pytest.approx(150.0)
+
+
+def test_diary_snapshot_immutability_micronutrients_copy_day_and_summary(
+    auth_client, db_session: Session
+) -> None:
+    client = auth_client()
+    nutrients = _seed_nutrients(db_session)
+
+    oats = _create_global_food(
+        db_session,
+        name="Rolled Oats",
+        calories_kcal=389.0,
+        protein_g=16.9,
+        carbs_g=66.3,
+        fat_g=6.9,
+        fiber_g=10.6,
+        nutrients={nutrients["iron"]: 4.7, nutrients["calcium"]: 54.0},
+    )
+    mystery = _create_global_food(
+        db_session,
+        name="Mystery Snack",
+        calories_kcal=200.0,
+        protein_g=5.0,
+        carbs_g=25.0,
+        fat_g=9.0,
+        nutrients={nutrients["calcium"]: 100.0},
+    )
+
+    today = date.today()
+    yesterday = today - timedelta(days=1)
+    y_str = yesterday.isoformat()
+    t_str = today.isoformat()
+
+    log1_resp = client.post(
+        "/api/logs",
+        json={
+            "log_date": y_str,
+            "meal_slot": "breakfast",
+            "food_id": oats.id,
+            "quantity": 50,
+            "unit_type": "g",
+        },
+    )
+    assert log1_resp.status_code == 201
+    log1 = log1_resp.json()
+    assert log1["calories_kcal"] == pytest.approx(194.5)
+    assert log1["micronutrients"]["iron"] == pytest.approx(2.35)
+
+    log2_resp = client.post(
+        "/api/logs",
+        json={
+            "log_date": y_str,
+            "meal_slot": "snack",
+            "food_id": mystery.id,
+            "quantity": 100,
+            "unit_type": "g",
+        },
+    )
+    assert log2_resp.status_code == 201
+
+    # Mutate underlying food calories & iron after logging -> snapshot must stay immutable!
+    oats.calories_kcal = 999.0
+    oats.nutrient_values[0].amount_per_basis = 99.0
+    db_session.commit()
+
+    diary_y = client.get(f"/api/logs?date={y_str}")
+    assert diary_y.status_code == 200
+    d = diary_y.json()
+    assert d["entry_count"] == 2
+    assert d["totals"]["calories_kcal"] == pytest.approx(394.5)
+    assert len(d["meals"]["breakfast"]) == 1
+    assert len(d["meals"]["snack"]) == 1
+
+    micros = {m["key"]: m for m in d["micronutrients"]}
+    assert micros["calcium"]["total_amount"] == pytest.approx(127.0)
+    assert micros["calcium"]["entry_count"] == 2
+    assert micros["calcium"]["total_entries"] == 2
+    assert micros["iron"]["total_amount"] == pytest.approx(2.35)
+    assert micros["iron"]["entry_count"] == 1
+    assert micros["iron"]["total_entries"] == 2
+
+    # Inject an unknown micronutrient key to verify graceful fallback metadata.
+    raw_log = db_session.get(FoodLog, log1["id"])
+    assert raw_log is not None
+    raw_log.micronutrients_json = '{"iron": 2.35, "calcium": 27.0, "mystery_factor": 12.5}'
+    db_session.commit()
+    diary_y2 = client.get(f"/api/logs?date={y_str}").json()
+    micros2 = {m["key"]: m for m in diary_y2["micronutrients"]}
+    assert micros2["mystery_factor"]["name"] == "Mystery Factor"
+    assert micros2["mystery_factor"]["total_amount"] == pytest.approx(12.5)
+    assert micros2["mystery_factor"]["fda_daily_value"] is None
+
+    # PATCH meal_slot only does NOT recalculate from mutated food.
+    patch_slot = client.patch(f"/api/logs/{log1['id']}", json={"meal_slot": "lunch"})
+    assert patch_slot.status_code == 200
+    assert patch_slot.json()["meal_slot"] == "lunch"
+    assert patch_slot.json()["calories_kcal"] == pytest.approx(194.5)
+
+    # copy-day filtered by meal_slots
+    copy_filtered = client.post(
+        "/api/logs/copy-day",
+        json={"source_date": y_str, "target_date": t_str, "meal_slots": ["lunch"]},
+    )
+    assert copy_filtered.status_code == 200
+    assert copy_filtered.json() == {"copied_count": 1}
+
+    # copy-day all slots into tomorrow
+    tomorrow = (today + timedelta(days=1)).isoformat()
+    copy_all = client.post(
+        "/api/logs/copy-day",
+        json={"source_date": y_str, "target_date": tomorrow},
+    )
+    assert copy_all.status_code == 200
+    assert copy_all.json() == {"copied_count": 2}
+
+    diary_t = client.get(f"/api/logs?date={t_str}").json()
+    assert diary_t["entry_count"] == 1
+    assert diary_t["totals"]["calories_kcal"] == pytest.approx(194.5)
+
+    # Summary endpoint
+    summary = client.get("/api/logs/summary?days=30")
+    assert summary.status_code == 200
+    pts = summary.json()
+    dates = [p["date"] for p in pts]
+    assert dates == sorted(dates)
+    assert y_str in dates and t_str in dates
+
+
+def test_weight_upsert_moving_average_and_delete(auth_client) -> None:
+    client = auth_client()
+    today = date.today()
+    d_minus_10 = (today - timedelta(days=10)).isoformat()
+    d_minus_6 = (today - timedelta(days=6)).isoformat()
+    d_minus_2 = (today - timedelta(days=2)).isoformat()
+    d_today = today.isoformat()
+
+    assert client.post("/api/weight", json={"log_date": d_minus_10, "weight_kg": 80.0}).status_code == 200
+    assert client.post("/api/weight", json={"log_date": d_minus_6, "weight_kg": 79.0}).status_code == 200
+    assert client.post("/api/weight", json={"log_date": d_minus_2, "weight_kg": 78.0}).status_code == 200
+    r_today = client.post(
+        "/api/weight",
+        json={"log_date": d_today, "weight_kg": 77.0, "note": "morning"},
+    )
+    assert r_today.status_code == 200
+    # Upsert same date overwrites value and note.
+    r_upsert = client.post(
+        "/api/weight",
+        json={"log_date": d_today, "weight_kg": 76.0, "note": "updated"},
+    )
+    assert r_upsert.status_code == 200
+    assert r_upsert.json()["id"] == r_today.json()["id"]
+    assert r_upsert.json()["weight_kg"] == pytest.approx(76.0)
+    assert r_upsert.json()["note"] == "updated"
+
+    hist = client.get("/api/weight?days=90")
+    assert hist.status_code == 200
+    data = hist.json()
+    assert len(data["entries"]) == 4
+
+    avg_by_date = {p["log_date"]: p["avg_weight_kg"] for p in data["moving_avg_7d"]}
+    assert avg_by_date[d_minus_10] == pytest.approx(80.0)
+    assert avg_by_date[d_minus_6] == pytest.approx((80.0 + 79.0) / 2.0)
+    assert avg_by_date[d_minus_2] == pytest.approx((79.0 + 78.0) / 2.0)
+    assert avg_by_date[d_today] == pytest.approx((79.0 + 78.0 + 76.0) / 3.0)
+
+    del_resp = client.delete(f"/api/weight/{r_today.json()['id']}")
+    assert del_resp.status_code == 204
+
+
+def test_multi_user_isolation(client: TestClient, db_session: Session) -> None:
+    shared_food = _create_global_food(
+        db_session,
+        name="Banana",
+        calories_kcal=89.0,
+        protein_g=1.1,
+        carbs_g=22.8,
+        fat_g=0.3,
+    )
+
+    # Register User A
+    r_a = client.post(
+        "/api/auth/register",
+        json={"email": "alice@example.com", "display_name": "Alice", "password": "password123"},
+    )
+    assert r_a.status_code == 201
+
+    recipe_a = client.post(
+        "/api/recipes",
+        json={
+            "name": "Alice Smoothie",
+            "servings_yield": 1,
+            "ingredients": [
+                {"ingredient_food_id": shared_food.id, "quantity": 100, "unit_type": "g"}
+            ],
+        },
+    )
+    assert recipe_a.status_code == 201
+    ra_id = recipe_a.json()["id"]
+    ra_food_id = recipe_a.json()["food_id"]
+
+    today = date.today().isoformat()
+    log_a = client.post(
+        "/api/logs",
+        json={
+            "log_date": today,
+            "meal_slot": "breakfast",
+            "food_id": shared_food.id,
+            "quantity": 100,
+            "unit_type": "g",
+        },
+    )
+    assert log_a.status_code == 201
+    la_id = log_a.json()["id"]
+
+    weight_a = client.post("/api/weight", json={"log_date": today, "weight_kg": 65.0})
+    assert weight_a.status_code == 200
+    wa_id = weight_a.json()["id"]
+
+    # Register User B (switches active cookie to User B)
+    r_b = client.post(
+        "/api/auth/register",
+        json={"email": "bob@example.com", "display_name": "Bob", "password": "password123"},
+    )
+    assert r_b.status_code == 201
+
+    # User B cannot see/edit/delete Alice's recipe or use Alice's recipe food.
+    assert client.get("/api/recipes").json() == []
+    assert client.get(f"/api/recipes/{ra_id}").status_code in (403, 404)
+    assert (
+        client.put(
+            f"/api/recipes/{ra_id}",
+            json={
+                "name": "Stolen",
+                "servings_yield": 1,
+                "ingredients": [],
+            },
+        ).status_code
+        in (403, 404)
+    )
+    assert client.delete(f"/api/recipes/{ra_id}").status_code in (403, 404)
+    assert (
+        client.post(
+            "/api/logs",
+            json={
+                "log_date": today,
+                "meal_slot": "lunch",
+                "food_id": ra_food_id,
+                "quantity": 1,
+                "unit_type": "serving",
+            },
+        ).status_code
+        in (403, 404)
+    )
+
+    # User B cannot see/edit/delete Alice's logs or weight.
+    assert client.get(f"/api/logs?date={today}").json()["entry_count"] == 0
+    assert client.patch(f"/api/logs/{la_id}", json={"meal_slot": "dinner"}).status_code in (403, 404)
+    assert client.delete(f"/api/logs/{la_id}").status_code in (403, 404)
+
+    assert client.get("/api/weight?days=90").json()["entries"] == []
+    assert client.delete(f"/api/weight/{wa_id}").status_code in (403, 404)

@@ -1,0 +1,29 @@
+services:
+  ration:
+    image: "${RATION_IMAGE:-ghcr.io/rieger07/health-tracker:latest}"
+    container_name: ration
+    restart: unless-stopped
+    environment:
+      DATABASE_PATH: /app/data/health_tracker.db
+      FRONTEND_DIST_DIR: /app/frontend/dist
+      SECRET_KEY: "${SECRET_KEY:-dev-insecure-change-me-in-production}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      GEMINI_MODEL: "${GEMINI_MODEL:-gemini-2.5-flash}"
+      ALLOW_REGISTRATION: "${ALLOW_REGISTRATION:-true}"
+      OFF_USER_AGENT: "${OFF_USER_AGENT:-Ration/1.0 (self-hosted)}"
+      # Optional: uncomment to pass COOKIE_SECURE from .env instead of auto-detecting HTTPS.
+      # COOKIE_SECURE: "${COOKIE_SECURE}"
+    volumes:
+      - ./data:/app/data
+    ports:
+      - "${RATION_PORT:-8000}:8000"
+    # Optional: attach Ration to an existing Nginx Proxy Manager Docker network
+    # so NPM can forward directly to container hostname "ration" on port 8000.
+    # Replace "nginx-proxy-manager_default" with your actual NPM network name.
+    # networks:
+    #   - npm_network
+
+# networks:
+#   npm_network:
+#     external: true
+#     name: nginx-proxy-manager_default

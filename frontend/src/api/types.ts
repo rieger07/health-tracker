@@ -1,0 +1,363 @@
+export interface AppConfig {
+  app_name: string;
+  gemini_enabled: boolean;
+  allow_registration: boolean;
+  usda_food_count: number;
+}
+
+export interface User {
+  id: number;
+  email: string;
+  display_name: string;
+  is_admin: boolean;
+  unit_system: 'metric' | 'imperial';
+  created_at: string;
+}
+
+export interface UserGoals {
+  id?: number;
+  effective_from?: string;
+  calories_kcal: number;
+  protein_g: number;
+  carbs_g: number;
+  fat_g: number;
+  fiber_g: number;
+  sodium_mg: number;
+  sugar_g: number;
+}
+
+export type FoodSource =
+  | 'usda_foundation'
+  | 'usda_sr_legacy'
+  | 'open_food_facts'
+  | 'gemini_label'
+  | 'custom'
+  | 'recipe';
+
+export type UnitType = 'g' | 'oz' | 'lb' | 'portion' | 'serving' | 'package';
+
+export type MealSlot = 'breakfast' | 'lunch' | 'dinner' | 'snack';
+
+export interface FoodPortion {
+  id: number;
+  label: string;
+  gram_weight: number | null;
+  serving_multiplier: number | null;
+  is_default: boolean;
+}
+
+export interface NutrientAmount {
+  key: string;
+  name: string;
+  unit: string;
+  category: string;
+  amount: number;
+  fda_daily_value: number | null;
+  percent_dv: number | null;
+}
+
+export interface FoodSummary {
+  id: number;
+  owner_user_id: number | null;
+  source: FoodSource;
+  name: string;
+  brand: string | null;
+  category: string | null;
+  barcode: string | null;
+  basis_unit: 'g' | 'serving';
+  basis_amount: number;
+  serving_size_g: number | null;
+  serving_description: string | null;
+  package_weight_g: number | null;
+  servings_per_package: number | null;
+  calories_kcal: number;
+  protein_g: number;
+  carbs_g: number;
+  fat_g: number;
+  fiber_g: number | null;
+  sugar_g: number | null;
+  sodium_mg: number | null;
+}
+
+export interface FoodDetail extends FoodSummary {
+  added_sugar_g: number | null;
+  saturated_fat_g: number | null;
+  trans_fat_g: number | null;
+  cholesterol_mg: number | null;
+  is_archived: boolean;
+  portions: FoodPortion[];
+  micronutrients: NutrientAmount[];
+  recipe_id?: number | null;
+}
+
+export interface FoodCreateInput {
+  name: string;
+  brand?: string | null;
+  category?: string | null;
+  barcode?: string | null;
+  source?: FoodSource;
+  basis_unit?: 'g' | 'serving';
+  basis_amount?: number;
+  serving_size_g?: number | null;
+  serving_description?: string | null;
+  package_weight_g?: number | null;
+  servings_per_package?: number | null;
+  calories_kcal: number;
+  protein_g: number;
+  carbs_g: number;
+  fat_g: number;
+  fiber_g?: number | null;
+  sugar_g?: number | null;
+  added_sugar_g?: number | null;
+  saturated_fat_g?: number | null;
+  trans_fat_g?: number | null;
+  cholesterol_mg?: number | null;
+  sodium_mg?: number | null;
+  micronutrients?: Record<string, number>;
+  portions?: Array<{
+    label: string;
+    gram_weight?: number | null;
+    serving_multiplier?: number | null;
+    is_default?: boolean;
+  }>;
+}
+
+export interface BarcodeLookupResult {
+  found: boolean;
+  barcode: string;
+  gemini_enabled: boolean;
+  food: FoodDetail | null;
+  source: string | null;
+}
+
+export interface LabelExtractionDraft {
+  name: string | null;
+  brand: string | null;
+  barcode: string | null;
+  serving_size_g: number | null;
+  serving_description: string | null;
+  servings_per_package: number | null;
+  package_weight_g: number | null;
+  calories_kcal: number | null;
+  protein_g: number | null;
+  carbs_g: number | null;
+  fat_g: number | null;
+  fiber_g: number | null;
+  sugar_g: number | null;
+  added_sugar_g: number | null;
+  saturated_fat_g: number | null;
+  trans_fat_g: number | null;
+  cholesterol_mg: number | null;
+  sodium_mg: number | null;
+  micronutrients: Record<string, number>;
+  warnings: string[];
+}
+
+export interface RecipeIngredientIn {
+  ingredient_food_id: number;
+  quantity: number;
+  unit_type: UnitType;
+  portion_id?: number | null;
+}
+
+export interface RecipeMacrosOut {
+  calories_kcal: number;
+  protein_g: number;
+  carbs_g: number;
+  fat_g: number;
+  fiber_g: number | null;
+  sugar_g: number | null;
+  added_sugar_g: number | null;
+  saturated_fat_g: number | null;
+  trans_fat_g: number | null;
+  cholesterol_mg: number | null;
+  sodium_mg: number | null;
+}
+
+export interface RecipeIngredientOut {
+  id: number;
+  ingredient_food_id: number;
+  ingredient_name: string;
+  ingredient_brand: string | null;
+  quantity: number;
+  unit_type: UnitType;
+  portion_id: number | null;
+  portion_label: string | null;
+  unit_label: string;
+  resolved_grams: number | null;
+  basis_factor: number;
+  sort_order: number;
+  calories_kcal: number;
+  protein_g: number;
+  carbs_g: number;
+  fat_g: number;
+}
+
+export interface RecipeSummary {
+  id: number;
+  food_id: number;
+  name: string;
+  servings_yield: number;
+  total_cooked_weight_g: number | null;
+  ingredient_count: number;
+  per_serving: RecipeMacrosOut;
+  total_macros: RecipeMacrosOut;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RecipeDetail extends RecipeSummary {
+  instructions: string | null;
+  basis_unit: 'g' | 'serving';
+  basis_amount: number;
+  serving_size_g: number | null;
+  ingredients: RecipeIngredientOut[];
+  micronutrients_total: NutrientAmount[];
+  micronutrients_per_serving: NutrientAmount[];
+}
+
+export interface RecipeWriteInput {
+  name: string;
+  instructions?: string | null;
+  servings_yield: number;
+  total_cooked_weight_g?: number | null;
+  ingredients: RecipeIngredientIn[];
+}
+
+export interface FoodLogEntry {
+  id: number;
+  log_date: string;
+  meal_slot: MealSlot;
+  food_id: number | null;
+  food_name_snapshot: string;
+  quantity: number;
+  unit_label: string;
+  resolved_grams: number | null;
+  basis_factor: number;
+  calories_kcal: number;
+  protein_g: number;
+  carbs_g: number;
+  fat_g: number;
+  fiber_g: number | null;
+  sugar_g: number | null;
+  added_sugar_g: number | null;
+  saturated_fat_g: number | null;
+  trans_fat_g: number | null;
+  cholesterol_mg: number | null;
+  sodium_mg: number | null;
+  micronutrients: Record<string, number>;
+  created_at: string;
+}
+
+export interface FoodLogCreateInput {
+  log_date: string;
+  meal_slot: MealSlot;
+  food_id: number;
+  quantity: number;
+  unit_type: UnitType;
+  portion_id?: number | null;
+}
+
+export interface FoodLogUpdateInput {
+  meal_slot?: MealSlot;
+  quantity?: number;
+  unit_type?: UnitType;
+  portion_id?: number | null;
+}
+
+export interface MicroSummaryItem {
+  key: string;
+  name: string;
+  unit: string;
+  category: string;
+  total_amount: number;
+  fda_daily_value: number | null;
+  percent_dv: number | null;
+  entry_count: number;
+  total_entries: number;
+}
+
+export interface DailyDiaryOut {
+  date: string;
+  goals: UserGoals;
+  totals: {
+    calories_kcal: number;
+    protein_g: number;
+    carbs_g: number;
+    fat_g: number;
+    fiber_g: number;
+    sugar_g: number;
+    added_sugar_g: number;
+    saturated_fat_g: number;
+    trans_fat_g: number;
+    cholesterol_mg: number;
+    sodium_mg: number;
+  };
+  meals: Record<MealSlot, FoodLogEntry[]>;
+  micronutrients: MicroSummaryItem[];
+  entry_count: number;
+}
+
+export interface DailySummaryPoint {
+  date: string;
+  calories_kcal: number;
+  protein_g: number;
+  carbs_g: number;
+  fat_g: number;
+  fiber_g: number;
+  entry_count: number;
+}
+
+export interface WeightEntry {
+  id: number;
+  log_date: string;
+  weight_kg: number;
+  note: string | null;
+}
+
+export interface WeightMovingAvgPoint {
+  log_date: string;
+  avg_weight_kg: number;
+}
+
+export interface WeightHistoryOut {
+  entries: WeightEntry[];
+  moving_avg_7d: WeightMovingAvgPoint[];
+}
+
+export interface WeightCreateInput {
+  log_date: string;
+  weight_kg: number;
+  note?: string | null;
+}
+
+export interface UsdaImportStatus {
+  state: 'idle' | 'running' | 'completed' | 'error';
+  message: string | null;
+  imported_count: number;
+  total_usda_foods: number;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export interface LoginInput {
+  email: string;
+  password: string;
+}
+
+export interface RegisterInput {
+  email: string;
+  password: string;
+  display_name: string;
+  unit_system?: 'metric' | 'imperial';
+}
+
+export interface UpdateProfileInput {
+  display_name?: string;
+  unit_system?: 'metric' | 'imperial';
+}
+
+export interface ChangePasswordInput {
+  current_password: string;
+  new_password: string;
+}

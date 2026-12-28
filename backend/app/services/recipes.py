@@ -1,0 +1,840 @@
+from __future__ import annotations
+
+import math
+from collections import deque
+from datetime import datetime, timezone
+
+from fastapi import HTTPException, status
+from sqlalchemy import select
+from sqlalchemy.orm import Session, selectinload
+
+from app.database import delete_food_fts, sync_food_fts
+from app.models.food import Food, FoodNutrient, FoodPortion, Nutrient
+from app.models.recipe import Recipe, RecipeIngredient
+from app.models.user import User
+from app.schemas.recipes import (
+    RecipeCreateIn,
+    RecipeDetail,
+    RecipeIngredientIn,
+    RecipeIngredientOut,
+    RecipeMacrosOut,
+    RecipeNutrientOut,
+    RecipeSummary,
+    RecipeUpdateIn,
+)
+
+OZ_TO_G = 28.349523125
+LB_TO_G = 453.59237
+
+VALID_UNIT_TYPES = {"g", "oz", "lb", "portion", "serving", "package"}
+
+REQUIRED_MACROS = ("calories_kcal", "protein_g", "carbs_g", "fat_g")
+OPTIONAL_MACROS = (
+    "fiber_g",
+    "sugar_g",
+    "added_sugar_g",
+    "saturated_fat_g",
+    "trans_fat_g",
+    "cholesterol_mg",
+    "sodium_mg",
+)
+ALL_MACROS = REQUIRED_MACROS + OPTIONAL_MACROS
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def format_quantity(quantity: float) -> str:
+    return f"{quantity:g}"
+
+
+def compute_percent_dv_safe(nutrient: Nutrient | None, amount: float) -> float | None:
+    if nutrient is None or nutrient.fda_daily_value is None or nutrient.fda_daily_value <= 0:
+        return None
+    try:
+        from app.services.nutrients import compute_percent_dv
+
+        return compute_percent_dv(nutrient, amount)
+    except ImportError:
+        return round((amount / nutrient.fda_daily_value) * 100.0, 2)
+
+
+def get_accessible_food(
+    db: Session,
+    food_id: int,
+    user: User,
+    *,
+    reject_archived: bool = True,
+) -> Food:
+    food = db.scalar(
+        select(Food)
+        .options(
+            selectinload(Food.portions),
+            selectinload(Food.nutrient_values).selectinload(FoodNutrient.nutrient),
+        )
+        .where(Food.id == food_id)
+    )
+    if food is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Food {food_id} not found",
+        )
+    if food.owner_user_id is not None and food.owner_user_id != user.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Food {food_id} not found",
+        )
+    if reject_archived and food.is_archived:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Food '{food.name}' is archived and cannot be used",
+        )
+    return food
+
+
+def resolve_food_unit(
+    db: Session,
+    food: Food,
+    quantity: float,
+    unit_type: str,
+    portion_id: int | None = None,
+) -> tuple[float | None, float, str]:
+    """Resolve (quantity, unit_type, portion_id) to (resolved_grams, basis_factor, unit_label)."""
+    if not math.isfinite(quantity) or quantity <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Quantity must be a positive number",
+        )
+    if unit_type not in VALID_UNIT_TYPES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported unit_type '{unit_type}'",
+        )
+    if not food.basis_amount or food.basis_amount <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Food '{food.name}' has an invalid basis_amount",
+        )
+
+    qty_str = format_quantity(quantity)
+
+    if unit_type in ("g", "oz", "lb"):
+        if unit_type == "g":
+            grams = quantity
+        elif unit_type == "oz":
+            grams = quantity * OZ_TO_G
+        else:
+            grams = quantity * LB_TO_G
+
+        if food.basis_unit == "g":
+            factor = grams / food.basis_amount
+        elif food.serving_size_g and food.serving_size_g > 0:
+            factor = (grams / food.serving_size_g) / food.basis_amount
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Food '{food.name}' does not define a gram basis or serving weight",
+            )
+        return grams, factor, f"{qty_str} {unit_type}"
+
+    if unit_type == "serving":
+        if food.basis_unit == "serving":
+            factor = quantity / food.basis_amount
+            grams = (
+                quantity * food.serving_size_g
+                if food.serving_size_g and food.serving_size_g > 0
+                else None
+            )
+        elif food.serving_size_g and food.serving_size_g > 0:
+            grams = quantity * food.serving_size_g
+            factor = grams / food.basis_amount
+        else:
+            default_portion = db.scalar(
+                select(FoodPortion).where(
+                    FoodPortion.food_id == food.id,
+                    FoodPortion.is_default.is_(True),
+                    FoodPortion.gram_weight.is_not(None),
+                )
+            )
+            if default_portion and default_portion.gram_weight and default_portion.gram_weight > 0:
+                grams = quantity * default_portion.gram_weight
+                factor = grams / food.basis_amount
+            else:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Food '{food.name}' does not define a serving size in grams",
+                )
+        noun = "serving" if quantity == 1 else "servings"
+        return grams, factor, f"{qty_str} {noun}"
+
+    if unit_type == "package":
+        if food.package_weight_g and food.package_weight_g > 0 and food.basis_unit == "g":
+            grams = quantity * food.package_weight_g
+            factor = grams / food.basis_amount
+        elif food.servings_per_package and food.servings_per_package > 0:
+            if food.basis_unit == "serving":
+                factor = (quantity * food.servings_per_package) / food.basis_amount
+                if food.package_weight_g and food.package_weight_g > 0:
+                    grams = quantity * food.package_weight_g
+                elif food.serving_size_g and food.serving_size_g > 0:
+                    grams = quantity * food.servings_per_package * food.serving_size_g
+                else:
+                    grams = None
+            elif food.serving_size_g and food.serving_size_g > 0:
+                grams = quantity * food.servings_per_package * food.serving_size_g
+                factor = grams / food.basis_amount
+            else:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Food '{food.name}' does not define package weight or serving size in grams",
+                )
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Food does not define package weight or servings per package",
+            )
+        noun = "package" if quantity == 1 else "packages"
+        return grams, factor, f"{qty_str} {noun}"
+
+    # unit_type == "portion"
+    if portion_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="portion_id is required when unit_type is 'portion'",
+        )
+    portion = db.scalar(
+        select(FoodPortion).where(
+            FoodPortion.id == portion_id,
+            FoodPortion.food_id == food.id,
+        )
+    )
+    if portion is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Portion {portion_id} not found for food '{food.name}'",
+        )
+
+    if portion.gram_weight is not None and portion.gram_weight > 0:
+        grams = quantity * portion.gram_weight
+        if food.basis_unit == "g":
+            factor = grams / food.basis_amount
+        elif food.serving_size_g and food.serving_size_g > 0:
+            factor = (grams / food.serving_size_g) / food.basis_amount
+        elif portion.serving_multiplier is not None and portion.serving_multiplier > 0:
+            factor = (quantity * portion.serving_multiplier) / food.basis_amount
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Food '{food.name}' does not define a serving weight in grams",
+            )
+    elif portion.serving_multiplier is not None and portion.serving_multiplier > 0:
+        if food.basis_unit == "serving":
+            factor = (quantity * portion.serving_multiplier) / food.basis_amount
+            grams = (
+                quantity * portion.serving_multiplier * food.serving_size_g
+                if food.serving_size_g and food.serving_size_g > 0
+                else None
+            )
+        elif food.serving_size_g and food.serving_size_g > 0:
+            grams = quantity * portion.serving_multiplier * food.serving_size_g
+            factor = grams / food.basis_amount
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Food '{food.name}' cannot resolve portion multiplier without a gram serving size",
+            )
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Portion '{portion.label}' does not define gram_weight or serving_multiplier",
+        )
+
+    return grams, factor, f"{qty_str} × {portion.label}"
+
+
+def _format_ingredient_unit_label(ing: RecipeIngredient) -> str:
+    qty_str = format_quantity(ing.quantity)
+    if ing.unit_type in ("g", "oz", "lb"):
+        return f"{qty_str} {ing.unit_type}"
+    if ing.unit_type == "serving":
+        noun = "serving" if ing.quantity == 1 else "servings"
+        return f"{qty_str} {noun}"
+    if ing.unit_type == "package":
+        noun = "package" if ing.quantity == 1 else "packages"
+        return f"{qty_str} {noun}"
+    if ing.portion is not None:
+        return f"{qty_str} × {ing.portion.label}"
+    return f"{qty_str} portion"
+
+
+def _load_recipe_full(db: Session, recipe_id: int) -> Recipe | None:
+    return db.scalar(
+        select(Recipe)
+        .options(
+            selectinload(Recipe.food)
+            .selectinload(Food.nutrient_values)
+            .selectinload(FoodNutrient.nutrient),
+            selectinload(Recipe.food).selectinload(Food.portions),
+            selectinload(Recipe.ingredients)
+            .selectinload(RecipeIngredient.ingredient_food)
+            .selectinload(Food.nutrient_values)
+            .selectinload(FoodNutrient.nutrient),
+            selectinload(Recipe.ingredients).selectinload(RecipeIngredient.portion),
+        )
+        .where(Recipe.id == recipe_id)
+    )
+
+
+def _get_user_recipe(db: Session, recipe_id: int, user: User) -> Recipe:
+    recipe = _load_recipe_full(db, recipe_id)
+    if recipe is None or recipe.food is None or recipe.food.is_archived:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Recipe not found",
+        )
+    if recipe.owner_user_id != user.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Recipe not found",
+        )
+    return recipe
+
+
+def _check_no_cycle(
+    db: Session,
+    target_food_id: int,
+    ingredient_food_ids: list[int],
+) -> None:
+    """Reject if target_food_id is reachable from any ingredient_food_id via recipe nesting."""
+    visited: set[int] = set()
+    stack: list[int] = list(ingredient_food_ids)
+
+    while stack:
+        current_food_id = stack.pop()
+        if current_food_id == target_food_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Circular recipe reference detected",
+            )
+        if current_food_id in visited:
+            continue
+        visited.add(current_food_id)
+
+        child_recipe = db.scalar(
+            select(Recipe)
+            .options(selectinload(Recipe.ingredients))
+            .where(Recipe.food_id == current_food_id)
+        )
+        if child_recipe is not None:
+            for child_ing in child_recipe.ingredients:
+                if child_ing.ingredient_food_id not in visited:
+                    stack.append(child_ing.ingredient_food_id)
+
+
+def _upsert_standard_recipe_portions(
+    db: Session,
+    food: Food,
+    servings_yield: float,
+    total_cooked_weight_g: float | None,
+) -> None:
+    """Update backing Food's standard portions in place to preserve FoodPortion IDs."""
+    existing_by_label = {p.label: p for p in food.portions}
+
+    if total_cooked_weight_g is not None and total_cooked_weight_g > 0:
+        serving_spec = {
+            "gram_weight": total_cooked_weight_g / servings_yield,
+            "serving_multiplier": 1.0,
+            "is_default": True,
+        }
+        whole_spec = {
+            "gram_weight": total_cooked_weight_g,
+            "serving_multiplier": servings_yield,
+            "is_default": False,
+        }
+    else:
+        serving_spec = {
+            "gram_weight": None,
+            "serving_multiplier": 1.0,
+            "is_default": True,
+        }
+        whole_spec = {
+            "gram_weight": None,
+            "serving_multiplier": servings_yield,
+            "is_default": False,
+        }
+
+    for label, spec in (("1 serving", serving_spec), ("1 whole recipe", whole_spec)):
+        portion = existing_by_label.get(label)
+        if portion is None:
+            portion = FoodPortion(
+                food_id=food.id,
+                label=label,
+                gram_weight=spec["gram_weight"],
+                serving_multiplier=spec["serving_multiplier"],
+                is_default=spec["is_default"],
+            )
+            db.add(portion)
+            food.portions.append(portion)
+        else:
+            portion.gram_weight = spec["gram_weight"]
+            portion.serving_multiplier = spec["serving_multiplier"]
+            portion.is_default = spec["is_default"]
+
+
+def _recompute_recipe_backing_food(db: Session, recipe: Recipe) -> None:
+    """Re-resolve ingredients, aggregate nutrients, update backing Food & FTS."""
+    food = recipe.food
+
+    macro_totals: dict[str, float] = {field: 0.0 for field in ALL_MACROS}
+    optional_present: dict[str, bool] = {field: False for field in OPTIONAL_MACROS}
+    micro_totals: dict[int, float] = {}
+
+    for ing in recipe.ingredients:
+        ing_food = ing.ingredient_food
+        resolved_grams, basis_factor, _label = resolve_food_unit(
+            db,
+            ing_food,
+            ing.quantity,
+            ing.unit_type,
+            ing.portion_id,
+        )
+        ing.resolved_grams = resolved_grams
+        ing.basis_factor = basis_factor
+
+        for field in REQUIRED_MACROS:
+            val = getattr(ing_food, field)
+            macro_totals[field] += float(val or 0.0) * basis_factor
+        for field in OPTIONAL_MACROS:
+            val = getattr(ing_food, field)
+            if val is not None:
+                optional_present[field] = True
+                macro_totals[field] += float(val) * basis_factor
+
+        for fn in ing_food.nutrient_values:
+            micro_totals[fn.nutrient_id] = (
+                micro_totals.get(fn.nutrient_id, 0.0) + float(fn.amount_per_basis) * basis_factor
+            )
+
+    if recipe.total_cooked_weight_g is not None and recipe.total_cooked_weight_g > 0:
+        scale = 100.0 / recipe.total_cooked_weight_g
+        food.basis_unit = "g"
+        food.basis_amount = 100.0
+        food.serving_size_g = recipe.total_cooked_weight_g / recipe.servings_yield
+        food.serving_description = "1 serving"
+        food.package_weight_g = recipe.total_cooked_weight_g
+        food.servings_per_package = recipe.servings_yield
+    else:
+        scale = 1.0 / recipe.servings_yield
+        food.basis_unit = "serving"
+        food.basis_amount = 1.0
+        food.serving_size_g = None
+        food.serving_description = "1 serving"
+        food.package_weight_g = None
+        food.servings_per_package = recipe.servings_yield
+
+    for field in REQUIRED_MACROS:
+        setattr(food, field, macro_totals[field] * scale)
+    for field in OPTIONAL_MACROS:
+        if optional_present[field]:
+            setattr(food, field, macro_totals[field] * scale)
+        else:
+            setattr(food, field, None)
+
+    food.updated_at = utcnow()
+    recipe.updated_at = utcnow()
+
+    _upsert_standard_recipe_portions(
+        db,
+        food,
+        recipe.servings_yield,
+        recipe.total_cooked_weight_g,
+    )
+
+    existing_nutrients = {fn.nutrient_id: fn for fn in food.nutrient_values}
+    for nutrient_id, total_amount in micro_totals.items():
+        scaled_amount = total_amount * scale
+        existing = existing_nutrients.pop(nutrient_id, None)
+        if existing is not None:
+            existing.amount_per_basis = scaled_amount
+        else:
+            fn = FoodNutrient(
+                food_id=food.id,
+                nutrient_id=nutrient_id,
+                amount_per_basis=scaled_amount,
+            )
+            db.add(fn)
+            food.nutrient_values.append(fn)
+
+    for stale in existing_nutrients.values():
+        food.nutrient_values.remove(stale)
+        db.delete(stale)
+
+    db.flush()
+    sync_food_fts(db, food)
+
+
+def _recalculate_ancestors(db: Session, root_recipe: Recipe) -> None:
+    """Topologically recompute all parent recipes that depend on root_recipe."""
+    # 1. Discover all ancestor recipes via BFS upward.
+    ancestors: dict[int, Recipe] = {}
+    children_map: dict[int, set[int]] = {}
+    parents_map: dict[int, set[int]] = {}
+
+    queue: deque[Recipe] = deque([root_recipe])
+    seen_food_ids: set[int] = {root_recipe.food_id}
+
+    while queue:
+        current = queue.popleft()
+        parent_recipes = list(
+            db.scalars(
+                select(Recipe)
+                .join(RecipeIngredient, RecipeIngredient.recipe_id == Recipe.id)
+                .where(RecipeIngredient.ingredient_food_id == current.food_id)
+                .distinct()
+            )
+        )
+        for parent in parent_recipes:
+            if parent.id == root_recipe.id:
+                continue
+            parents_map.setdefault(current.id, set()).add(parent.id)
+            children_map.setdefault(parent.id, set()).add(current.id)
+            if parent.id not in ancestors:
+                ancestors[parent.id] = parent
+                if parent.food_id not in seen_food_ids:
+                    seen_food_ids.add(parent.food_id)
+                    queue.append(parent)
+
+    if not ancestors:
+        return
+
+    # 2. Kahn's topological sort over the ancestor subgraph (root already recomputed).
+    in_degree: dict[int, int] = {}
+    for aid in ancestors:
+        deps_in_ancestors = children_map.get(aid, set()) & ancestors.keys()
+        in_degree[aid] = len(deps_in_ancestors)
+
+    ready = deque(aid for aid, deg in in_degree.items() if deg == 0)
+    processed: set[int] = set()
+
+    while ready:
+        aid = ready.popleft()
+        processed.add(aid)
+        # Re-load with eager relationships so child food values are fresh.
+        loaded = _load_recipe_full(db, aid)
+        if loaded is not None:
+            _recompute_recipe_backing_food(db, loaded)
+        for pid in parents_map.get(aid, set()):
+            if pid in in_degree:
+                in_degree[pid] -= 1
+                if in_degree[pid] == 0:
+                    ready.append(pid)
+
+
+def _compute_recipe_totals_for_response(
+    recipe: Recipe,
+) -> tuple[RecipeMacrosOut, RecipeMacrosOut, list[RecipeNutrientOut], list[RecipeNutrientOut]]:
+    """Compute exact total and per-serving macros/micronutrients from backing food."""
+    food = recipe.food
+    if recipe.total_cooked_weight_g is not None and recipe.total_cooked_weight_g > 0:
+        total_factor = recipe.total_cooked_weight_g / food.basis_amount
+    else:
+        total_factor = recipe.servings_yield / food.basis_amount
+
+    per_serving_factor = total_factor / recipe.servings_yield
+
+    def build_macros(factor: float) -> RecipeMacrosOut:
+        return RecipeMacrosOut(
+            calories_kcal=float(food.calories_kcal or 0.0) * factor,
+            protein_g=float(food.protein_g or 0.0) * factor,
+            carbs_g=float(food.carbs_g or 0.0) * factor,
+            fat_g=float(food.fat_g or 0.0) * factor,
+            fiber_g=(float(food.fiber_g) * factor) if food.fiber_g is not None else None,
+            sugar_g=(float(food.sugar_g) * factor) if food.sugar_g is not None else None,
+            added_sugar_g=(
+                float(food.added_sugar_g) * factor if food.added_sugar_g is not None else None
+            ),
+            saturated_fat_g=(
+                float(food.saturated_fat_g) * factor
+                if food.saturated_fat_g is not None
+                else None
+            ),
+            trans_fat_g=(
+                float(food.trans_fat_g) * factor if food.trans_fat_g is not None else None
+            ),
+            cholesterol_mg=(
+                float(food.cholesterol_mg) * factor
+                if food.cholesterol_mg is not None
+                else None
+            ),
+            sodium_mg=(float(food.sodium_mg) * factor) if food.sodium_mg is not None else None,
+        )
+
+    total_micros: list[RecipeNutrientOut] = []
+    per_serving_micros: list[RecipeNutrientOut] = []
+
+    sorted_fns = sorted(
+        food.nutrient_values,
+        key=lambda fn: (fn.nutrient.category, fn.nutrient.name) if fn.nutrient else ("", ""),
+    )
+    for fn in sorted_fns:
+        n = fn.nutrient
+        if n is None:
+            continue
+        t_amt = float(fn.amount_per_basis) * total_factor
+        s_amt = float(fn.amount_per_basis) * per_serving_factor
+        total_micros.append(
+            RecipeNutrientOut(
+                key=n.key,
+                name=n.name,
+                unit=n.unit,
+                category=n.category,
+                amount=t_amt,
+                fda_daily_value=n.fda_daily_value,
+                percent_dv=compute_percent_dv_safe(n, t_amt),
+            )
+        )
+        per_serving_micros.append(
+            RecipeNutrientOut(
+                key=n.key,
+                name=n.name,
+                unit=n.unit,
+                category=n.category,
+                amount=s_amt,
+                fda_daily_value=n.fda_daily_value,
+                percent_dv=compute_percent_dv_safe(n, s_amt),
+            )
+        )
+
+    return build_macros(total_factor), build_macros(per_serving_factor), total_micros, per_serving_micros
+
+
+def serialize_recipe_summary(recipe: Recipe) -> RecipeSummary:
+    total_macros, per_serving, _t_micro, _s_micro = _compute_recipe_totals_for_response(recipe)
+    return RecipeSummary(
+        id=recipe.id,
+        food_id=recipe.food_id,
+        name=recipe.food.name,
+        servings_yield=recipe.servings_yield,
+        total_cooked_weight_g=recipe.total_cooked_weight_g,
+        ingredient_count=len(recipe.ingredients),
+        per_serving=per_serving,
+        total_macros=total_macros,
+        created_at=recipe.created_at,
+        updated_at=recipe.updated_at,
+    )
+
+
+def serialize_recipe_detail(recipe: Recipe) -> RecipeDetail:
+    total_macros, per_serving, total_micros, per_serving_micros = (
+        _compute_recipe_totals_for_response(recipe)
+    )
+    ingredient_outs: list[RecipeIngredientOut] = []
+    for ing in sorted(recipe.ingredients, key=lambda x: x.sort_order):
+        ing_food = ing.ingredient_food
+        factor = ing.basis_factor
+        ingredient_outs.append(
+            RecipeIngredientOut(
+                id=ing.id,
+                ingredient_food_id=ing.ingredient_food_id,
+                ingredient_name=ing_food.name,
+                ingredient_brand=ing_food.brand,
+                quantity=ing.quantity,
+                unit_type=ing.unit_type,
+                portion_id=ing.portion_id,
+                portion_label=ing.portion.label if ing.portion else None,
+                unit_label=_format_ingredient_unit_label(ing),
+                resolved_grams=ing.resolved_grams,
+                basis_factor=factor,
+                sort_order=ing.sort_order,
+                calories_kcal=float(ing_food.calories_kcal or 0.0) * factor,
+                protein_g=float(ing_food.protein_g or 0.0) * factor,
+                carbs_g=float(ing_food.carbs_g or 0.0) * factor,
+                fat_g=float(ing_food.fat_g or 0.0) * factor,
+            )
+        )
+
+    return RecipeDetail(
+        id=recipe.id,
+        food_id=recipe.food_id,
+        name=recipe.food.name,
+        instructions=recipe.instructions,
+        servings_yield=recipe.servings_yield,
+        total_cooked_weight_g=recipe.total_cooked_weight_g,
+        basis_unit=recipe.food.basis_unit,
+        basis_amount=recipe.food.basis_amount,
+        serving_size_g=recipe.food.serving_size_g,
+        ingredient_count=len(ingredient_outs),
+        per_serving=per_serving,
+        total_macros=total_macros,
+        ingredients=ingredient_outs,
+        micronutrients_total=total_micros,
+        micronutrients_per_serving=per_serving_micros,
+        created_at=recipe.created_at,
+        updated_at=recipe.updated_at,
+    )
+
+
+def _validate_and_build_ingredients(
+    db: Session,
+    recipe: Recipe,
+    items: list[RecipeIngredientIn],
+    user: User,
+) -> list[RecipeIngredient]:
+    built: list[RecipeIngredient] = []
+    for idx, item in enumerate(items):
+        ing_food = get_accessible_food(db, item.ingredient_food_id, user, reject_archived=True)
+        resolved_grams, basis_factor, _label = resolve_food_unit(
+            db,
+            ing_food,
+            item.quantity,
+            item.unit_type,
+            item.portion_id,
+        )
+        portion = None
+        if item.unit_type == "portion" and item.portion_id is not None:
+            portion = db.get(FoodPortion, item.portion_id)
+
+        ing = RecipeIngredient(
+            recipe_id=recipe.id,
+            ingredient_food_id=ing_food.id,
+            quantity=item.quantity,
+            unit_type=item.unit_type,
+            portion_id=item.portion_id if item.unit_type == "portion" else None,
+            resolved_grams=resolved_grams,
+            basis_factor=basis_factor,
+            sort_order=idx,
+        )
+        ing.ingredient_food = ing_food
+        ing.portion = portion
+        built.append(ing)
+    return built
+
+
+def list_recipes(db: Session, user: User) -> list[RecipeSummary]:
+    recipes = list(
+        db.scalars(
+            select(Recipe)
+            .join(Food, Recipe.food_id == Food.id)
+            .options(
+                selectinload(Recipe.food)
+                .selectinload(Food.nutrient_values)
+                .selectinload(FoodNutrient.nutrient),
+                selectinload(Recipe.ingredients),
+            )
+            .where(
+                Recipe.owner_user_id == user.id,
+                Food.is_archived.is_(False),
+            )
+            .order_by(Recipe.updated_at.desc(), Recipe.id.desc())
+        )
+    )
+    return [serialize_recipe_summary(r) for r in recipes]
+
+
+def get_recipe_detail(db: Session, recipe_id: int, user: User) -> RecipeDetail:
+    recipe = _get_user_recipe(db, recipe_id, user)
+    return serialize_recipe_detail(recipe)
+
+
+def create_recipe(db: Session, payload: RecipeCreateIn, user: User) -> RecipeDetail:
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Recipe name cannot be empty",
+        )
+
+    backing_food = Food(
+        owner_user_id=user.id,
+        source="recipe",
+        name=name,
+        category="Recipe",
+        basis_unit="g" if (payload.total_cooked_weight_g and payload.total_cooked_weight_g > 0) else "serving",
+        basis_amount=100.0 if (payload.total_cooked_weight_g and payload.total_cooked_weight_g > 0) else 1.0,
+        servings_per_package=payload.servings_yield,
+        calories_kcal=0.0,
+        protein_g=0.0,
+        carbs_g=0.0,
+        fat_g=0.0,
+    )
+    db.add(backing_food)
+    db.flush()
+
+    recipe = Recipe(
+        food_id=backing_food.id,
+        owner_user_id=user.id,
+        servings_yield=payload.servings_yield,
+        total_cooked_weight_g=payload.total_cooked_weight_g,
+        instructions=payload.instructions,
+    )
+    recipe.food = backing_food
+    db.add(recipe)
+    db.flush()
+
+    built_ingredients = _validate_and_build_ingredients(db, recipe, payload.ingredients, user)
+    for ing in built_ingredients:
+        db.add(ing)
+        recipe.ingredients.append(ing)
+    db.flush()
+
+    _recompute_recipe_backing_food(db, recipe)
+    db.commit()
+
+    refreshed = _load_recipe_full(db, recipe.id)
+    assert refreshed is not None
+    return serialize_recipe_detail(refreshed)
+
+
+def update_recipe(
+    db: Session,
+    recipe_id: int,
+    payload: RecipeUpdateIn,
+    user: User,
+) -> RecipeDetail:
+    recipe = _get_user_recipe(db, recipe_id, user)
+
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Recipe name cannot be empty",
+        )
+
+    # Validate ingredients & check cycles before mutating.
+    ingredient_food_ids = [item.ingredient_food_id for item in payload.ingredients]
+    _check_no_cycle(db, recipe.food_id, ingredient_food_ids)
+    built_ingredients = _validate_and_build_ingredients(db, recipe, payload.ingredients, user)
+
+    # Apply metadata changes.
+    recipe.food.name = name
+    recipe.instructions = payload.instructions
+    recipe.servings_yield = payload.servings_yield
+    recipe.total_cooked_weight_g = payload.total_cooked_weight_g
+
+    # Replace ingredients.
+    for old_ing in list(recipe.ingredients):
+        recipe.ingredients.remove(old_ing)
+        db.delete(old_ing)
+    db.flush()
+
+    for ing in built_ingredients:
+        db.add(ing)
+        recipe.ingredients.append(ing)
+    db.flush()
+
+    _recompute_recipe_backing_food(db, recipe)
+    _recalculate_ancestors(db, recipe)
+    db.commit()
+
+    refreshed = _load_recipe_full(db, recipe.id)
+    assert refreshed is not None
+    return serialize_recipe_detail(refreshed)
+
+
+def delete_recipe(db: Session, recipe_id: int, user: User) -> None:
+    recipe = _get_user_recipe(db, recipe_id, user)
+    recipe.food.is_archived = True
+    recipe.food.updated_at = utcnow()
+    delete_food_fts(db, recipe.food.id)
+    db.commit()
