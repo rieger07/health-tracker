@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import sys
 from pathlib import Path
 
@@ -38,15 +40,75 @@ def _cmd_seed_starter(_args: argparse.Namespace) -> int:
 
 def _cmd_import_usda(args: argparse.Namespace) -> int:
     init_db()
+    progress_json = bool(args.progress_json)
+    if progress_json:
+        try:
+            os.nice(10)
+        except OSError:
+            pass
+
+    def _emit_json(event: dict) -> None:
+        print(json.dumps(event), flush=True)
+
     if args.file:
         path = Path(args.file).expanduser().resolve()
         source = args.source or "usda_sr_legacy"
-        with SessionLocal() as db:
-            count = import_usda_json_file(db, path, source=source)
-        print(f"Imported/updated {count} foods from {path} ({source}).")
+        try:
+            with SessionLocal() as db:
+                if progress_json:
+                    def _on_progress(processed: int, total: int | None) -> None:
+                        msg = (
+                            f"Importing {source} ({processed} foods)..."
+                            if total is None
+                            else f"Importing {source} ({processed}/{total})..."
+                        )
+                        _emit_json(
+                            {
+                                "state": "running",
+                                "message": msg,
+                                "imported_count": processed,
+                            }
+                        )
+
+                    count = import_usda_json_file(
+                        db,
+                        path,
+                        source=source,
+                        progress_callback=_on_progress,
+                    )
+                else:
+                    count = import_usda_json_file(db, path, source=source)
+        except Exception as exc:
+            if progress_json:
+                _emit_json(
+                    {
+                        "state": "error",
+                        "message": f"USDA import failed: {exc}",
+                        "imported_count": 0,
+                    }
+                )
+                return 1
+            raise
+
+        if progress_json:
+            _emit_json(
+                {
+                    "state": "completed",
+                    "message": f"Imported {count} USDA foods.",
+                    "imported_count": count,
+                }
+            )
+        else:
+            print(f"Imported/updated {count} foods from {path} ({source}).")
     else:
-        count = import_usda_from_web(SessionLocal)
-        print(f"Imported/updated {count} USDA foods from FoodData Central.")
+        if progress_json:
+            try:
+                import_usda_from_web(SessionLocal, progress_emitter=_emit_json)
+            except Exception:
+                return 1
+        else:
+            count = import_usda_from_web(SessionLocal)
+            print(f"Imported/updated {count} USDA foods from FoodData Central.")
     return 0
 
 
@@ -102,6 +164,11 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("usda_foundation", "usda_sr_legacy"),
         default=None,
         help="USDA source tag when importing from file",
+    )
+    p_import.add_argument(
+        "--progress-json",
+        action="store_true",
+        help="Emit newline-delimited JSON progress events on stdout",
     )
     p_import.set_defaults(func=_cmd_import_usda)
 

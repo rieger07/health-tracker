@@ -1,17 +1,21 @@
 from __future__ import annotations
 
+import io
 import json
+import time
 import zipfile
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
-from app.models.food import Food, FoodNutrient, Nutrient
+from app.models.food import Food, FoodNutrient, FoodPortion, Nutrient
 from app.models.log import FoodLog
 from app.models.user import User
+from app.services import usda_import
 from app.services.nutrients import (
     compute_percent_dv,
     dv_to_amount,
@@ -21,8 +25,10 @@ from app.services.nutrients import (
 )
 from app.services.usda_import import (
     _reset_import_status_for_tests,
+    get_import_status,
     import_usda_json_file,
     seed_starter_foods,
+    start_background_usda_import,
 )
 
 
@@ -406,3 +412,347 @@ def test_admin_import_status_permissions(client: TestClient) -> None:
     assert client.get("/api/admin/usda/status").status_code == 403
     assert client.post("/api/admin/import-usda").status_code == 403
     assert client.post("/api/admin/usda/import").status_code == 403
+
+
+def test_import_usda_json_batched_progress_and_upsert(
+    db_session: Session, tmp_path: Path
+) -> None:
+    def _make_record(fdc_id: int, name: str, kcal: float, portion_g: float, vit_c: float) -> dict:
+        return {
+            "fdcId": fdc_id,
+            "description": name,
+            "foodCategory": {"description": "Test Category"},
+            "foodNutrients": [
+                {"nutrient": {"id": 1008, "unitName": "kcal"}, "amount": kcal},
+                {"nutrient": {"id": 1003, "unitName": "g"}, "amount": 5.0},
+                {"nutrient": {"id": 1162, "unitName": "mg"}, "amount": vit_c},
+            ],
+            "foodPortions": [
+                {"portionDescription": "1 serving", "gramWeight": portion_g},
+                {"portionDescription": "1 cup", "gramWeight": portion_g * 2},
+            ],
+        }
+
+    records = [
+        _make_record(9900101 + i, f"BatchAlpha Food {i}", 100.0 + i, 50.0, 10.0 + i)
+        for i in range(5)
+    ]
+    json_path = tmp_path / "batch_foundation.json"
+    json_path.write_text(json.dumps({"FoundationFoods": records}), encoding="utf-8")
+
+    progress_events: list[tuple[int, int | None]] = []
+    count = import_usda_json_file(
+        db_session,
+        json_path,
+        source="usda_foundation",
+        batch_size=2,
+        progress_callback=lambda done, total: progress_events.append((done, total)),
+    )
+    assert count == 5
+    assert progress_events == [(2, None), (4, None), (5, None)]
+
+    food_ids = list(
+        db_session.scalars(
+            select(Food.id).where(Food.fdc_id.between(9900101, 9900105))
+        ).all()
+    )
+    assert len(food_ids) == 5
+    assert (
+        db_session.scalar(
+            select(func.count(FoodPortion.id)).where(FoodPortion.food_id.in_(food_ids))
+        )
+        == 10
+    )
+    assert (
+        db_session.scalar(
+            select(func.count(FoodNutrient.food_id)).where(FoodNutrient.food_id.in_(food_ids))
+        )
+        == 5
+    )
+
+    # Re-import with updated names, macros, and only 1 portion per food
+    updated_records = [
+        {
+            "fdcId": 9900101 + i,
+            "description": f"BatchBeta Food {i}",
+            "foodCategory": {"description": "Updated Category"},
+            "foodNutrients": [
+                {"nutrient": {"id": 1008, "unitName": "kcal"}, "amount": 200.0 + i},
+                {"nutrient": {"id": 1162, "unitName": "mg"}, "amount": 25.0},
+                {"nutrient": {"id": 1087, "unitName": "mg"}, "amount": 80.0},
+            ],
+            "foodPortions": [
+                {"portionDescription": "1 bowl", "gramWeight": 120.0},
+            ],
+        }
+        for i in range(5)
+    ]
+    json_path.write_text(json.dumps({"FoundationFoods": updated_records}), encoding="utf-8")
+
+    progress_events_2: list[tuple[int, int | None]] = []
+    count_2 = import_usda_json_file(
+        db_session,
+        json_path,
+        source="usda_foundation",
+        batch_size=2,
+        progress_callback=lambda done, total: progress_events_2.append((done, total)),
+    )
+    assert count_2 == 5
+    assert progress_events_2 == [(2, None), (4, None), (5, None)]
+
+    assert (
+        db_session.scalar(
+            select(func.count(Food.id)).where(Food.fdc_id.between(9900101, 9900105))
+        )
+        == 5
+    )
+    assert (
+        db_session.scalar(
+            select(func.count(FoodPortion.id)).where(FoodPortion.food_id.in_(food_ids))
+        )
+        == 5
+    )
+    assert (
+        db_session.scalar(
+            select(func.count(FoodNutrient.food_id)).where(FoodNutrient.food_id.in_(food_ids))
+        )
+        == 10
+    )
+
+    sample = db_session.scalar(select(Food).where(Food.fdc_id == 9900101))
+    assert sample is not None
+    assert sample.name == "BatchBeta Food 0"
+    assert sample.calories_kcal == 200.0
+    assert sample.portions[0].label == "1 bowl"
+
+    old_hits = db_session.execute(
+        text("SELECT food_id FROM foods_fts WHERE foods_fts MATCH '\"BatchAlpha\"*'")
+    ).all()
+    new_hits = db_session.execute(
+        text("SELECT food_id FROM foods_fts WHERE foods_fts MATCH '\"BatchBeta\"*'")
+    ).all()
+    assert len(old_hits) == 0
+    assert len(new_hits) == 5
+
+
+class _FakePopen:
+    def __init__(self, stdout_lines: list[str], stderr_lines: list[str], returncode: int) -> None:
+        self.stdout = io.StringIO("".join(f"{line}\n" for line in stdout_lines))
+        self.stderr = io.StringIO("".join(f"{line}\n" for line in stderr_lines))
+        self._returncode = returncode
+
+    def wait(self) -> int:
+        return self._returncode
+
+
+def _wait_for_terminal_state(db_session: Session, timeout: float = 3.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        current = get_import_status(db_session)
+        if current.state in ("completed", "error"):
+            return current
+        time.sleep(0.02)
+    return get_import_status(db_session)
+
+
+def test_start_background_usda_import_subprocess_success(
+    db_session: Session, monkeypatch
+) -> None:
+    _reset_import_status_for_tests()
+    captured: dict[str, object] = {}
+
+    def _fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["env"] = kwargs.get("env")
+        return _FakePopen(
+            stdout_lines=[
+                json.dumps({"state": "running", "message": "Downloading...", "imported_count": 0}),
+                json.dumps(
+                    {
+                        "state": "running",
+                        "message": "Importing usda_foundation (20/42)...",
+                        "imported_count": 20,
+                    }
+                ),
+                json.dumps(
+                    {
+                        "state": "completed",
+                        "message": "Imported 42 USDA foods.",
+                        "imported_count": 42,
+                    }
+                ),
+            ],
+            stderr_lines=[],
+            returncode=0,
+        )
+
+    monkeypatch.setattr(usda_import.subprocess, "Popen", _fake_popen)
+
+    initial, started = start_background_usda_import(db_session, lambda: db_session)
+    assert started is True
+    assert initial.state in ("running", "completed")
+
+    cmd = captured["cmd"]
+    assert cmd == [
+        usda_import.sys.executable,
+        "-m",
+        "app.cli",
+        "import-usda",
+        "--progress-json",
+    ]
+    assert captured["env"]["DATABASE_PATH"] == usda_import.settings.DATABASE_PATH
+
+    final = _wait_for_terminal_state(db_session)
+    assert final.state == "completed"
+    assert final.imported_count == 42
+    assert final.message == "Imported 42 USDA foods."
+    assert final.finished_at is not None
+
+
+def test_start_background_usda_import_subprocess_error_from_stderr(
+    db_session: Session, monkeypatch
+) -> None:
+    _reset_import_status_for_tests()
+
+    def _fake_popen(_cmd, **_kwargs):
+        return _FakePopen(
+            stdout_lines=[
+                json.dumps({"state": "running", "message": "Downloading...", "imported_count": 0}),
+            ],
+            stderr_lines=["ConnectionError: USDA server unreachable"],
+            returncode=1,
+        )
+
+    monkeypatch.setattr(usda_import.subprocess, "Popen", _fake_popen)
+
+    _initial, started = start_background_usda_import(db_session, lambda: db_session)
+    assert started is True
+
+    final = _wait_for_terminal_state(db_session)
+    assert final.state == "error"
+    assert "USDA server unreachable" in (final.message or "")
+    assert final.finished_at is not None
+
+
+def test_start_background_usda_import_subprocess_error_from_json(
+    db_session: Session, monkeypatch
+) -> None:
+    _reset_import_status_for_tests()
+
+    def _fake_popen(_cmd, **_kwargs):
+        return _FakePopen(
+            stdout_lines=[
+                json.dumps(
+                    {
+                        "state": "error",
+                        "message": "USDA import failed: corrupt zip",
+                        "imported_count": 10,
+                    }
+                ),
+            ],
+            stderr_lines=["Traceback..."],
+            returncode=1,
+        )
+
+    monkeypatch.setattr(usda_import.subprocess, "Popen", _fake_popen)
+
+    _initial, started = start_background_usda_import(db_session, lambda: db_session)
+    assert started is True
+
+    final = _wait_for_terminal_state(db_session)
+    assert final.state == "error"
+    assert final.imported_count == 10
+    assert final.message == "USDA import failed: corrupt zip"
+    assert final.finished_at is not None
+
+
+def test_streaming_usda_parser_tiny_chunks_and_structures(
+    db_session: Session, tmp_path: Path
+) -> None:
+    # 1. FoundationFoods with multibyte unicode and extra preceding keys (including number + object)
+    foundation_text = (
+        '\ufeff{"version": 123456789, "meta": {"generated": "2026-01-01", "items": [1, 2, 3]}, '
+        '"FoundationFoods": ['
+        '{"fdcId": 9910001, "description": "Crème Brûlée — µg Test", '
+        '"foodNutrients": [{"nutrient": {"id": 1008, "unitName": "kcal"}, "amount": 250}]}, '
+        '{"fdcId": 9910002, "description": "Jalapeño Pepper", '
+        '"foodNutrients": [{"nutrient": {"id": 1008, "unitName": "kcal"}, "amount": 29}]}'
+        ']}'
+    )
+    key, it = usda_import._iter_usda_records_from_stream(
+        io.StringIO(foundation_text), chunk_size=17
+    )
+    assert key == "FoundationFoods"
+    items = list(it)
+    assert len(items) == 2
+    assert items[0]["description"] == "Crème Brûlée — µg Test"
+    assert items[1]["description"] == "Jalapeño Pepper"
+
+    # 2. SRLegacyFoods
+    sr_text = json.dumps(
+        {
+            "SRLegacyFoods": [
+                {
+                    "fdcId": 9910003,
+                    "description": "Legacy Oat Bran",
+                    "foodNutrients": [
+                        {"nutrient": {"id": 1008, "unitName": "kcal"}, "amount": 246}
+                    ],
+                }
+            ]
+        }
+    )
+    sr_key, sr_it = usda_import._iter_usda_records_from_stream(
+        io.StringIO(sr_text), chunk_size=17
+    )
+    assert sr_key == "SRLegacyFoods"
+    assert [r["fdcId"] for r in sr_it] == [9910003]
+
+    # 3. Bare JSON array
+    bare_text = json.dumps(
+        [
+            {
+                "fdcId": 9910004,
+                "description": "Bare Array Food",
+                "foodNutrients": [
+                    {"nutrient": {"id": 1008, "unitName": "kcal"}, "amount": 90}
+                ],
+            }
+        ]
+    )
+    bare_key, bare_it = usda_import._iter_usda_records_from_stream(
+        io.StringIO(bare_text), chunk_size=17
+    )
+    assert bare_key is None
+    assert [r["fdcId"] for r in bare_it] == [9910004]
+
+    # 4. Full streaming import via import_usda_json_file with chunk_size=17 (JSON + ZIP)
+    json_path = tmp_path / "unicode_foundation.json"
+    json_path.write_text(foundation_text, encoding="utf-8")
+    imported = import_usda_json_file(
+        db_session,
+        json_path,
+        source="usda_foundation",
+        batch_size=1,
+        chunk_size=17,
+    )
+    assert imported == 2
+    creme = db_session.scalar(select(Food).where(Food.fdc_id == 9910001))
+    assert creme is not None
+    assert creme.name == "Crème Brûlée — µg Test"
+
+    zip_path = tmp_path / "sr_legacy.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("sr_legacy.json", sr_text.encode("utf-8"))
+    zip_imported = import_usda_json_file(
+        db_session,
+        zip_path,
+        source="usda_sr_legacy",
+        chunk_size=17,
+    )
+    assert zip_imported == 1
+
+    # 5. Unsupported structures raise ValueError
+    for bad in ("", "{}", '{"OtherKey": []}', "123", '{"FoundationFoods": "oops"}'):
+        with pytest.raises(ValueError):
+            usda_import._iter_usda_records_from_stream(io.StringIO(bad), chunk_size=17)
