@@ -16,6 +16,7 @@ from app.models.food import Food
 from app.routers import (
     admin,
     auth,
+    fasting,
     foods,
     goals,
     images,
@@ -71,6 +72,7 @@ for module_router in (
     scanner.router,
     recipes.router,
     logs.router,
+    fasting.router,
     sharing.router,
     supplements.router,
     weight.router,

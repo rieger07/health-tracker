@@ -609,9 +609,17 @@ export function KpiTrendsPanel({ days, visibleMetrics }: KpiTrendsPanelProps) {
       {visibleKpis.length > 0 && (
         <div className="rounded-lg border border-zinc-200 bg-white shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 px-4 py-3 dark:border-zinc-800">
-            <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-              Daily Consistency Matrix
-            </h2>
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                Daily Consistency Matrix
+              </h2>
+              {(stats.fasting_days_count ?? 0) > 0 && (
+                <span className="rounded-full border border-sky-200 bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-700 dark:border-sky-800/70 dark:bg-sky-950/60 dark:text-sky-300">
+                  {stats.fasting_days_count} fasting{' '}
+                  {stats.fasting_days_count === 1 ? 'day' : 'days'} excluded from goal penalties
+                </span>
+              )}
+            </div>
             {stats.daily.length > 14 && (
               <button
                 type="button"
@@ -706,25 +714,58 @@ export function KpiTrendsPanel({ days, visibleMetrics }: KpiTrendsPanelProps) {
                   ];
                   const cells = allCells.filter((cell) => visibleMetrics?.[cell.key] !== false);
 
+                  const isFastingDay = row.is_fasting_day === true;
+
                   return (
-                    <tr key={row.date} className="hover:bg-zinc-50 dark:hover:bg-zinc-800/40">
+                    <tr
+                      key={row.date}
+                      className={
+                        isFastingDay
+                          ? 'bg-sky-50/40 dark:bg-sky-950/20'
+                          : 'hover:bg-zinc-50 dark:hover:bg-zinc-800/40'
+                      }
+                    >
                       <td className="px-4 py-2 font-medium tabular-nums text-zinc-900 dark:text-zinc-100">
-                        {row.date}
+                        <span className="inline-flex items-center gap-1.5">
+                          <span>{row.date}</span>
+                          {isFastingDay && (
+                            <span className="rounded-sm border border-sky-200 bg-sky-50 px-1.5 py-px text-[10px] font-medium text-sky-700 dark:border-sky-800/70 dark:bg-sky-950/60 dark:text-sky-300">
+                              Fast
+                            </span>
+                          )}
+                        </span>
                       </td>
                       {cells.map((cell) => (
                         <td key={cell.key} className="px-2 py-2 text-center">
-                          <span
-                            title={cell.title}
-                            aria-label={cell.title}
-                            className={`inline-block h-3 w-3 rounded-full ${dotColorClass(cell.met, cell.direction)}`}
-                          />
+                          {isFastingDay ? (
+                            <span
+                              title="Fasting day (excluded from goal penalties)"
+                              className="text-zinc-400 dark:text-zinc-500"
+                            >
+                              —
+                            </span>
+                          ) : (
+                            <span
+                              title={cell.title}
+                              aria-label={cell.title}
+                              className={`inline-block h-3 w-3 rounded-full ${dotColorClass(cell.met, cell.direction)}`}
+                            />
+                          )}
                         </td>
                       ))}
                       <td className="px-4 py-2 text-right font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
-                        {row.goals_met_count}/7
-                        <span className="ml-1.5 font-normal text-zinc-500 dark:text-zinc-400">
-                          ({Math.round(row.overall_score_pct)}%)
-                        </span>
+                        {isFastingDay ? (
+                          <span className="text-xs font-medium text-sky-700 dark:text-sky-300">
+                            Protected
+                          </span>
+                        ) : (
+                          <>
+                            {row.goals_met_count}/7
+                            <span className="ml-1.5 font-normal text-zinc-500 dark:text-zinc-400">
+                              ({Math.round(row.overall_score_pct)}%)
+                            </span>
+                          </>
+                        )}
                       </td>
                     </tr>
                   );

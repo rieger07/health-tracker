@@ -8,6 +8,7 @@ import {
   Loader2,
   Plus,
   Sparkles,
+  Timer,
   Wand2,
   X,
 } from 'lucide-react';
@@ -18,11 +19,13 @@ import {
   createRecipe,
   fetchAiMealSuggestions,
   fetchDailySuggestions,
+  fetchFastingSummary,
 } from '../api/client';
 import type {
   AiMealIdea,
   AiMealIdeaItem,
   DailySuggestionsOut,
+  FastingSummary,
   FoodSuggestionItem,
   MealSlot,
   SuggestionFocus,
@@ -178,9 +181,24 @@ export function BalanceSuggestionsModal({
     staleTime: 15_000,
   });
 
+  const fastingQuery = useQuery<FastingSummary>({
+    queryKey: ['fasting'],
+    queryFn: () => fetchFastingSummary(30),
+    enabled: isOpen,
+    staleTime: 30_000,
+  });
+
   const data = suggestionsQuery.data;
+  const activeFast = fastingQuery.data?.active_fast ?? null;
   const geminiEnabled = Boolean(data?.gemini_enabled ?? config?.gemini_enabled);
   const isNetCarbs = data?.carb_mode === 'net';
+
+  const formatElapsedHours = (hours: number): string => {
+    const totalMinutes = Math.max(0, Math.round(hours * 60));
+    const h = Math.floor(totalMinutes / 60);
+    const m = totalMinutes % 60;
+    return `${h}h ${m}m`;
+  };
 
   if (!isOpen) {
     return null;
@@ -467,6 +485,17 @@ export function BalanceSuggestionsModal({
 
         {/* Summary & Controls */}
         <div className="space-y-3 border-b border-zinc-200 px-4 py-3 dark:border-zinc-800">
+          {activeFast && (
+            <div className="flex items-start gap-2 rounded-md border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-900 dark:border-sky-900/60 dark:bg-sky-950/40 dark:text-sky-200">
+              <Timer className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
+              <span className="tabular-nums">
+                Active fast in progress ({formatElapsedHours(activeFast.elapsed_hours)} /{' '}
+                {activeFast.target_hours}h) — use these ideas when you&apos;re ready to break your
+                fast.
+              </span>
+            </div>
+          )}
+
           {/* Remaining Targets Strip */}
           {data && (
             <div className="flex flex-wrap gap-1.5">

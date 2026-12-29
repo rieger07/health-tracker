@@ -1,5 +1,10 @@
 from app.models.food import Food, FoodImage, FoodNutrient, FoodPortion, Nutrient
-from app.models.log import FoodLog, UserSupplementStackItem, WeightLog
+from app.models.log import (
+    FastingSession,
+    FoodLog,
+    UserSupplementStackItem,
+    WeightLog,
+)
 from app.models.recipe import Recipe, RecipeIngredient, RecipeTag
 from app.models.user import (
     User,
@@ -28,4 +33,5 @@ __all__ = [
     "FoodLog",
     "WeightLog",
     "UserSupplementStackItem",
+    "FastingSession",
 ]

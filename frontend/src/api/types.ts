@@ -547,6 +547,7 @@ export interface DailyKpiPoint {
   met_sodium: boolean;
   goals_met_count: number;
   overall_score_pct: number;
+  is_fasting_day?: boolean;
 }
 
 export interface MicroTrendItem {
@@ -574,6 +575,7 @@ export interface NutritionStatsOut {
   kpis: KpiMetricSummary[];
   daily: DailyKpiPoint[];
   micronutrient_averages: MicroTrendItem[];
+  fasting_days_count?: number;
 }
 
 export type SexOption = 'male' | 'female' | 'unspecified';
@@ -691,4 +693,55 @@ export interface SupplementStackLogResult {
   logged_count: number;
   skipped_count: number;
   entries: FoodLogEntry[];
+}
+
+export interface FastingSession {
+  id: number;
+  started_at: string;
+  ended_at: string | null;
+  target_hours: number;
+  elapsed_hours: number;
+  is_active: boolean;
+  met_target: boolean;
+  is_fasting_day: boolean;
+  fast_date: string | null;
+  note: string | null;
+}
+
+export interface FastingSummary {
+  active_fast: FastingSession | null;
+  fasting_day_dates: string[];
+  recent_fasts: FastingSession[];
+  completed_count: number;
+  target_met_count: number;
+  avg_duration_hours: number;
+  longest_duration_hours: number;
+  fasting_days_count: number;
+}
+
+export interface FastingStartInput {
+  started_at?: string | null;
+  target_hours?: number;
+  is_fasting_day?: boolean;
+  fast_date?: string | null;
+  note?: string | null;
+}
+
+export interface FastingUpdateInput {
+  started_at?: string | null;
+  ended_at?: string | null;
+  target_hours?: number | null;
+  is_fasting_day?: boolean | null;
+  fast_date?: string | null;
+  note?: string | null;
+}
+
+export interface FastingEndInput {
+  ended_at?: string | null;
+  note?: string | null;
+}
+
+export interface FastingDayToggleInput {
+  fast_date: string;
+  enabled: boolean;
 }

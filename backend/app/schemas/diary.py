@@ -173,6 +173,7 @@ class DailyKpiPoint(BaseModel):
     met_sodium: bool
     goals_met_count: int
     overall_score_pct: float
+    is_fasting_day: bool = False
 
 
 class MicroTrendItem(BaseModel):
@@ -194,6 +195,7 @@ class NutritionStatsOut(BaseModel):
     logged_days: int
     logging_streak_days: int
     longest_streak_days: int
+    fasting_days_count: int = 0
     overall_adherence_pct: float
     carb_mode: Literal["total", "net"]
     goals: UserGoalOut

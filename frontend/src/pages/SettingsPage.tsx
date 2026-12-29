@@ -75,6 +75,7 @@ const BODY_METRIC_TOGGLES: Array<{ key: string; label: string }> = [
   { key: 'whtr', label: 'Waist-to-Height' },
   { key: 'body_fat', label: 'Body Fat %' },
   { key: 'protein_per_weight', label: 'Protein / Weight' },
+  { key: 'fasting', label: 'Fasting' },
 ];
 
 const NUTRITION_KPI_TOGGLES: Array<{ key: string; label: string }> = [

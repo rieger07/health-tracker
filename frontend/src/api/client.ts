@@ -9,6 +9,12 @@ import type {
   DailyDiaryOut,
   DailySuggestionsOut,
   DailySummaryPoint,
+  FastingDayToggleInput,
+  FastingEndInput,
+  FastingSession,
+  FastingStartInput,
+  FastingSummary,
+  FastingUpdateInput,
   FoodCreateInput,
   FoodDetail,
   FoodImageOut,
@@ -421,6 +427,43 @@ export function logSupplementStack(
   input: SupplementStackLogInput,
 ): Promise<SupplementStackLogResult> {
   return apiFetch<SupplementStackLogResult>('/api/supplements/stack/log', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+// Fasting
+export function fetchFastingSummary(days = 30): Promise<FastingSummary> {
+  return apiFetch<FastingSummary>(`/api/fasting${buildQuery({ days })}`);
+}
+
+export function startFast(input: FastingStartInput = {}): Promise<FastingSession> {
+  return apiFetch<FastingSession>('/api/fasting/start', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export function endFast(sessionId: number, input: FastingEndInput = {}): Promise<FastingSession> {
+  return apiFetch<FastingSession>(`/api/fasting/${sessionId}/end`, {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export function updateFast(sessionId: number, input: FastingUpdateInput): Promise<FastingSession> {
+  return apiFetch<FastingSession>(`/api/fasting/${sessionId}`, {
+    method: 'PUT',
+    body: JSON.stringify(input),
+  });
+}
+
+export function deleteFast(sessionId: number): Promise<void> {
+  return apiFetch<void>(`/api/fasting/${sessionId}`, { method: 'DELETE' });
+}
+
+export function toggleFastingDay(input: FastingDayToggleInput): Promise<FastingSummary> {
+  return apiFetch<FastingSummary>('/api/fasting/day', {
     method: 'POST',
     body: JSON.stringify(input),
   });

@@ -8,7 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models.food import Food, FoodPortion, Nutrient
-from app.models.log import FoodLog, WeightLog
+from app.models.log import FastingSession, FoodLog, WeightLog
 from app.models.user import User, UserCarbSettings, UserGoal
 from app.routers.goals import (
     build_user_goal_out,
@@ -573,6 +573,20 @@ def get_nutrition_stats(
         )
     )
 
+    fasting_day_dates: set[date] = {
+        d
+        for d in db.scalars(
+            select(FastingSession.fast_date).where(
+                FastingSession.user_id == user.id,
+                FastingSession.is_fasting_day.is_(True),
+                FastingSession.fast_date.is_not(None),
+                FastingSession.fast_date >= start_date,
+                FastingSession.fast_date <= end_date,
+            )
+        ).all()
+        if d is not None
+    }
+
     by_date: dict[date, dict[str, float]] = {}
     daily_micros: dict[date, dict[str, float]] = {}
 
@@ -687,22 +701,24 @@ def get_nutrition_stats(
                 met_sodium=met_sod,
                 goals_met_count=goals_met_count,
                 overall_score_pct=overall_score_pct,
+                is_fasting_day=(d in fasting_day_dates),
             )
         )
 
     logged_days = len(daily_points)
     logged_date_set = set(by_date.keys())
+    active_streak_dates = logged_date_set | fasting_day_dates
 
     # Current calendar logging streak ending at today (or yesterday if today has no logs yet).
-    if end_date in logged_date_set:
+    if end_date in active_streak_dates:
         cursor = end_date
-    elif (end_date - timedelta(days=1)) in logged_date_set:
+    elif (end_date - timedelta(days=1)) in active_streak_dates:
         cursor = end_date - timedelta(days=1)
     else:
         cursor = None
 
     logging_streak_days = 0
-    while cursor is not None and cursor >= start_date and cursor in logged_date_set:
+    while cursor is not None and cursor >= start_date and cursor in active_streak_dates:
         logging_streak_days += 1
         cursor -= timedelta(days=1)
 
@@ -711,7 +727,7 @@ def get_nutrition_stats(
     current_run = 0
     day_cursor = start_date
     while day_cursor <= end_date:
-        if day_cursor in logged_date_set:
+        if day_cursor in active_streak_dates:
             current_run += 1
             if current_run > longest_streak_days:
                 longest_streak_days = current_run
@@ -719,9 +735,12 @@ def get_nutrition_stats(
             current_run = 0
         day_cursor += timedelta(days=1)
 
+    scored_points = [p for p in daily_points if not p.is_fasting_day]
+    scored_days = len(scored_points)
+
     overall_adherence_pct = (
-        round(sum(p.overall_score_pct for p in daily_points) / logged_days, 1)
-        if logged_days > 0
+        round(sum(p.overall_score_pct for p in scored_points) / scored_days, 1)
+        if scored_days > 0
         else 0.0
     )
 
@@ -736,8 +755,8 @@ def get_nutrition_stats(
         goal_val: float,
     ) -> KpiMetricSummary:
         days_met = sum(1 for flag in met_flags if flag)
-        daily_avg = round(sum(values) / logged_days, 1) if logged_days > 0 else 0.0
-        adherence = round((days_met / logged_days) * 100.0, 1) if logged_days > 0 else 0.0
+        daily_avg = round(sum(values) / scored_days, 1) if scored_days > 0 else 0.0
+        adherence = round((days_met / scored_days) * 100.0, 1) if scored_days > 0 else 0.0
 
         streak = 0
         for flag in reversed(met_flags):
@@ -747,10 +766,10 @@ def get_nutrition_stats(
                 break
 
         trend_pct: float | None = None
-        if logged_days >= 4:
-            mid = logged_days // 2
+        if scored_days >= 4:
+            mid = scored_days // 2
             first_avg = sum(values[:mid]) / mid
-            second_avg = sum(values[mid:]) / (logged_days - mid)
+            second_avg = sum(values[mid:]) / (scored_days - mid)
             if first_avg > 0:
                 trend_pct = round(((second_avg - first_avg) / first_avg) * 100.0, 1)
 
@@ -762,7 +781,7 @@ def get_nutrition_stats(
             daily_average=daily_avg,
             goal=goal_val,
             days_met=days_met,
-            logged_days=logged_days,
+            logged_days=scored_days,
             adherence_pct=adherence,
             current_streak=streak,
             trend_pct=trend_pct,
@@ -774,8 +793,8 @@ def get_nutrition_stats(
             label="Calories",
             unit="kcal",
             direction="range",
-            values=[p.calories_kcal for p in daily_points],
-            met_flags=[p.met_calories for p in daily_points],
+            values=[p.calories_kcal for p in scored_points],
+            met_flags=[p.met_calories for p in scored_points],
             goal_val=float(current_goal.calories_kcal or 0.0),
         ),
         _build_kpi_summary(
@@ -783,8 +802,8 @@ def get_nutrition_stats(
             label="Protein",
             unit="g",
             direction="minimum",
-            values=[p.protein_g for p in daily_points],
-            met_flags=[p.met_protein for p in daily_points],
+            values=[p.protein_g for p in scored_points],
+            met_flags=[p.met_protein for p in scored_points],
             goal_val=float(current_goal.protein_g or 0.0),
         ),
         _build_kpi_summary(
@@ -794,9 +813,9 @@ def get_nutrition_stats(
             direction="limit",
             values=[
                 p.net_carbs_g if carb_mode == "net" else p.carbs_g
-                for p in daily_points
+                for p in scored_points
             ],
-            met_flags=[p.met_carbs for p in daily_points],
+            met_flags=[p.met_carbs for p in scored_points],
             goal_val=float(current_goal.carbs_g or 0.0),
         ),
         _build_kpi_summary(
@@ -804,8 +823,8 @@ def get_nutrition_stats(
             label="Fat",
             unit="g",
             direction="limit",
-            values=[p.fat_g for p in daily_points],
-            met_flags=[p.met_fat for p in daily_points],
+            values=[p.fat_g for p in scored_points],
+            met_flags=[p.met_fat for p in scored_points],
             goal_val=float(current_goal.fat_g or 0.0),
         ),
         _build_kpi_summary(
@@ -813,8 +832,8 @@ def get_nutrition_stats(
             label="Fiber",
             unit="g",
             direction="minimum",
-            values=[p.fiber_g for p in daily_points],
-            met_flags=[p.met_fiber for p in daily_points],
+            values=[p.fiber_g for p in scored_points],
+            met_flags=[p.met_fiber for p in scored_points],
             goal_val=float(current_goal.fiber_g or 0.0),
         ),
         _build_kpi_summary(
@@ -822,8 +841,8 @@ def get_nutrition_stats(
             label="Sugar",
             unit="g",
             direction="limit",
-            values=[p.sugar_g for p in daily_points],
-            met_flags=[p.met_sugar for p in daily_points],
+            values=[p.sugar_g for p in scored_points],
+            met_flags=[p.met_sugar for p in scored_points],
             goal_val=float(current_goal.sugar_g or 0.0),
         ),
         _build_kpi_summary(
@@ -831,8 +850,8 @@ def get_nutrition_stats(
             label="Sodium",
             unit="mg",
             direction="limit",
-            values=[p.sodium_mg for p in daily_points],
-            met_flags=[p.met_sodium for p in daily_points],
+            values=[p.sodium_mg for p in scored_points],
+            met_flags=[p.met_sodium for p in scored_points],
             goal_val=float(current_goal.sodium_mg or 0.0),
         ),
     ]
@@ -894,6 +913,7 @@ def get_nutrition_stats(
         logged_days=logged_days,
         logging_streak_days=logging_streak_days,
         longest_streak_days=longest_streak_days,
+        fasting_days_count=len(fasting_day_dates),
         overall_adherence_pct=overall_adherence_pct,
         carb_mode=carb_mode,  # type: ignore[arg-type]
         goals=build_user_goal_out(current_goal, carb_settings),

@@ -26,6 +26,7 @@ import {
   createFoodLog,
   deleteFoodLog,
   deleteSupplementStackItem,
+  fetchBodyProfile,
   fetchDailyDiary,
   fetchFood,
   fetchSupplementStack,
@@ -34,6 +35,7 @@ import {
   upsertSupplementStackItem,
 } from '../api/client';
 import type {
+  BodyProfileOut,
   DailyDiaryOut,
   FoodDetail,
   FoodLogEntry,
@@ -42,6 +44,7 @@ import type {
   SupplementStackItem,
 } from '../api/types';
 import { BalanceSuggestionsModal } from '../components/BalanceSuggestionsModal';
+import { FastingBanner } from '../components/FastingBanner';
 import { FoodPickerModal } from '../components/FoodPickerModal';
 import type { FoodPickerSelection } from '../components/FoodPickerModal';
 import { FoodThumbnail } from '../components/FoodThumbnail';
@@ -512,6 +515,13 @@ export function DiaryPage() {
     queryFn: fetchSupplementStack,
   });
 
+  const bodyProfileQuery = useQuery<BodyProfileOut>({
+    queryKey: ['body-profile'],
+    queryFn: fetchBodyProfile,
+    staleTime: 60_000,
+  });
+  const showFasting = bodyProfileQuery.data?.visible_metrics?.fasting !== false;
+
   const invalidateDiaryAndSummary = async () => {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ['diary', date] }),
@@ -920,6 +930,9 @@ export function DiaryPage() {
 
             <MacroRings totals={diary.totals} goals={diary.goals} />
           </section>
+
+          {/* Optional Fasting Banner */}
+          {showFasting && <FastingBanner date={date} />}
 
           {/* Expandable Micronutrients */}
           <MicroBreakdown

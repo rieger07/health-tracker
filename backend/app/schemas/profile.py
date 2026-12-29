@@ -25,6 +25,7 @@ DEFAULT_VISIBLE_METRICS: dict[str, bool] = {
     "fiber": True,
     "sugar": True,
     "sodium": True,
+    "fasting": True,
 }
 
 

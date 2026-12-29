@@ -8,6 +8,7 @@ import {
   Plus,
   Scale,
   SlidersHorizontal,
+  Timer,
   Trash2,
   X,
 } from 'lucide-react';
@@ -25,8 +26,10 @@ import {
 import {
   ApiError,
   createWeightEntry,
+  deleteFast,
   deleteWeightEntry,
   fetchBodyProfile,
+  fetchFastingSummary,
   fetchWeightHistory,
   updateBodyProfile,
 } from '../api/client';
@@ -69,6 +72,7 @@ const BODY_METRIC_TOGGLES: Array<{ key: string; label: string }> = [
   { key: 'whtr', label: 'Waist-to-Height' },
   { key: 'body_fat', label: 'Body Fat %' },
   { key: 'protein_per_weight', label: 'Protein / Weight' },
+  { key: 'fasting', label: 'Fasting' },
 ];
 
 interface WeightChartPoint {
@@ -152,6 +156,23 @@ export function ProgressPage() {
     queryKey: ['weight-history', days],
     queryFn: () => fetchWeightHistory(days),
     enabled: activeTab === 'weight',
+  });
+
+  const fastingEnabled = visibleMetrics?.fasting !== false;
+  const fastingQuery = useQuery({
+    queryKey: ['fasting', days],
+    queryFn: () => fetchFastingSummary(days),
+    enabled: fastingEnabled,
+  });
+
+  const deleteFastMutation = useMutation({
+    mutationFn: deleteFast,
+    onSuccess: () => {
+      void Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['fasting'] }),
+        queryClient.invalidateQueries({ queryKey: ['nutrition-stats'] }),
+      ]);
+    },
   });
 
   const invalidateAfterWeightChange = () =>
@@ -443,7 +464,145 @@ export function ProgressPage() {
       )}
 
       {activeTab === 'kpi' ? (
-        <KpiTrendsPanel days={days} visibleMetrics={visibleMetrics} />
+        <div className="space-y-6">
+          <KpiTrendsPanel days={days} visibleMetrics={visibleMetrics} />
+
+          {fastingEnabled &&
+            fastingQuery.data &&
+            (Boolean(fastingQuery.data.active_fast) ||
+              fastingQuery.data.completed_count > 0 ||
+              fastingQuery.data.fasting_days_count > 0) && (
+              <div className="space-y-4 rounded-lg border border-zinc-200 bg-white p-4 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 pb-3 dark:border-zinc-800">
+                  <div className="flex items-center gap-2">
+                    <Timer className="h-4 w-4 text-sky-600 dark:text-sky-400" />
+                    <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                      Fasting Summary — Last {days} Days
+                    </h2>
+                  </div>
+                  {fastingQuery.data.active_fast && (
+                    <span className="rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium tabular-nums text-emerald-700 dark:border-emerald-800/70 dark:bg-emerald-950/60 dark:text-emerald-300">
+                      Active fast: {fastingQuery.data.active_fast.elapsed_hours.toFixed(1)}h /{' '}
+                      {fastingQuery.data.active_fast.target_hours}h
+                    </span>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
+                  <div className="rounded-md border border-zinc-200 bg-zinc-50 p-3 dark:border-zinc-800 dark:bg-zinc-950">
+                    <p className="text-[10px] font-medium uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
+                      Completed
+                    </p>
+                    <p className="mt-0.5 text-lg font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
+                      {fastingQuery.data.completed_count}
+                    </p>
+                  </div>
+                  <div className="rounded-md border border-zinc-200 bg-zinc-50 p-3 dark:border-zinc-800 dark:bg-zinc-950">
+                    <p className="text-[10px] font-medium uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
+                      Target Met
+                    </p>
+                    <p className="mt-0.5 text-lg font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
+                      {fastingQuery.data.completed_count > 0
+                        ? `${Math.round(
+                            (fastingQuery.data.target_met_count /
+                              fastingQuery.data.completed_count) *
+                              100,
+                          )}%`
+                        : '—'}
+                    </p>
+                  </div>
+                  <div className="rounded-md border border-zinc-200 bg-zinc-50 p-3 dark:border-zinc-800 dark:bg-zinc-950">
+                    <p className="text-[10px] font-medium uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
+                      Avg Duration
+                    </p>
+                    <p className="mt-0.5 text-lg font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
+                      {fastingQuery.data.avg_duration_hours.toFixed(1)}h
+                    </p>
+                  </div>
+                  <div className="rounded-md border border-zinc-200 bg-zinc-50 p-3 dark:border-zinc-800 dark:bg-zinc-950">
+                    <p className="text-[10px] font-medium uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
+                      Longest
+                    </p>
+                    <p className="mt-0.5 text-lg font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
+                      {fastingQuery.data.longest_duration_hours.toFixed(1)}h
+                    </p>
+                  </div>
+                  <div className="rounded-md border border-zinc-200 bg-zinc-50 p-3 dark:border-zinc-800 dark:bg-zinc-950">
+                    <p className="text-[10px] font-medium uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
+                      Fasting Days
+                    </p>
+                    <p className="mt-0.5 text-lg font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
+                      {fastingQuery.data.fasting_days_count}
+                    </p>
+                  </div>
+                </div>
+
+                {fastingQuery.data.recent_fasts.length > 0 && (
+                  <ul className="divide-y divide-zinc-200 rounded-md border border-zinc-200 dark:divide-zinc-800 dark:border-zinc-800">
+                    {fastingQuery.data.recent_fasts.slice(0, 10).map((session) => {
+                      const isDeletingFast =
+                        deleteFastMutation.isPending &&
+                        deleteFastMutation.variables === session.id;
+                      const startLabel = new Date(session.started_at).toLocaleDateString(
+                        undefined,
+                        { month: 'short', day: 'numeric' },
+                      );
+                      return (
+                        <li
+                          key={session.id}
+                          className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-xs"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-medium tabular-nums text-zinc-900 dark:text-zinc-100">
+                                {session.fast_date ?? startLabel}
+                              </span>
+                              <span className="tabular-nums text-zinc-600 dark:text-zinc-300">
+                                {session.elapsed_hours.toFixed(1)}h / {session.target_hours}h
+                              </span>
+                              {session.is_active ? (
+                                <span className="rounded-sm border border-emerald-200 bg-emerald-50 px-1.5 py-px text-[10px] font-medium text-emerald-700 dark:border-emerald-800/70 dark:bg-emerald-950/60 dark:text-emerald-300">
+                                  Active
+                                </span>
+                              ) : session.met_target ? (
+                                <span className="rounded-sm border border-emerald-200 bg-emerald-50 px-1.5 py-px text-[10px] font-medium text-emerald-700 dark:border-emerald-800/70 dark:bg-emerald-950/60 dark:text-emerald-300">
+                                  Target met
+                                </span>
+                              ) : null}
+                              {session.is_fasting_day && (
+                                <span className="rounded-sm border border-sky-200 bg-sky-50 px-1.5 py-px text-[10px] font-medium text-sky-700 dark:border-sky-800/70 dark:bg-sky-950/60 dark:text-sky-300">
+                                  Fasting day
+                                </span>
+                              )}
+                            </div>
+                            {session.note && (
+                              <p className="mt-0.5 truncate text-zinc-500 dark:text-zinc-400">
+                                {session.note}
+                              </p>
+                            )}
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => deleteFastMutation.mutate(session.id)}
+                            disabled={isDeletingFast}
+                            aria-label={`Delete fasting session on ${session.fast_date ?? startLabel}`}
+                            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-zinc-200 text-zinc-500 transition-colors hover:border-red-300 hover:bg-red-50 hover:text-red-700 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-400 dark:hover:border-red-900/60 dark:hover:bg-red-950/50 dark:hover:text-red-300"
+                          >
+                            {isDeletingFast ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Trash2 className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </div>
+            )}
+        </div>
       ) : (
         <div className="space-y-6">
           {/* Log Weight Form */}

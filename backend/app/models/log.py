@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import date, datetime, timezone
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     Date,
     DateTime,
@@ -132,6 +133,42 @@ class UserSupplementStackItem(Base):
         nullable=True,
     )
     sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class FastingSession(Base):
+    __tablename__ = "fasting_sessions"
+    __table_args__ = (
+        CheckConstraint(
+            "target_hours > 0 AND target_hours <= 168",
+            name="ck_fasting_sessions_target_hours",
+        ),
+        Index("ix_fasting_sessions_user_id_started_at", "user_id", "started_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    ended_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    target_hours: Mapped[float] = mapped_column(
+        Float, nullable=False, default=16.0
+    )
+    is_fasting_day: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    fast_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow
     )
