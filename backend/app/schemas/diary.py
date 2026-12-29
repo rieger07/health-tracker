@@ -228,6 +228,42 @@ class WeightMovingAvgPoint(BaseModel):
     avg_weight_kg: float
 
 
+class WeightTrajectoryPoint(BaseModel):
+    log_date: date
+    predicted_weight_kg: float | None = None
+    projected_actual_kg: float | None = None
+    projected_planned_kg: float | None = None
+
+
+class WeightPredictionOut(BaseModel):
+    confidence: Literal["insufficient", "low", "medium", "high"]
+    span_days: int
+    weight_entries_count: int
+    calorie_logged_days: int
+    start_trend_weight_kg: float | None = None
+    current_trend_weight_kg: float | None = None
+    observed_change_kg: float | None = None
+    predicted_change_kg: float | None = None
+    actual_rate_kg_per_week: float | None = None
+    actual_rate_kg_per_month: float | None = None
+    predicted_rate_kg_per_week: float | None = None
+    predicted_rate_kg_per_month: float | None = None
+    planned_rate_kg_per_week: float | None = None
+    planned_rate_kg_per_month: float | None = None
+    avg_daily_intake_kcal: float | None = None
+    formula_tdee_kcal: float | None = None
+    observed_tdee_kcal: float | None = None
+    tdee_variance_kcal: float | None = None
+    projected_months_to_goal: float | None = None
+    projected_goal_date: date | None = None
+    planned_goal_date: date | None = None
+    behavior_status: Literal["insufficient_data", "ahead", "on_track", "slower", "opposite"]
+    behavior_summary: str
+    predicted_basis: Literal["calories", "plan", "none"]
+    trajectory: list[WeightTrajectoryPoint]
+
+
 class WeightHistoryOut(BaseModel):
     entries: list[WeightEntryOut]
     moving_avg_7d: list[WeightMovingAvgPoint]
+    prediction: WeightPredictionOut

@@ -36,6 +36,7 @@ import {
 import type { BodyProfileOut } from '../api/types';
 import { BodyMetricsPanel } from '../components/BodyMetricsPanel';
 import { KpiTrendsPanel } from '../components/KpiTrendsPanel';
+import { WeightPredictionCard } from '../components/WeightPredictionCard';
 import { useAuth } from '../context/AuthContext';
 import {
   KG_TO_LB,
@@ -80,6 +81,9 @@ interface WeightChartPoint {
   label: string;
   actual: number | null;
   avg7d: number | null;
+  predicted: number | null;
+  projectedActual: number | null;
+  projectedPlanned: number | null;
 }
 
 function shortDateLabel(isoDate: string): string {
@@ -109,6 +113,7 @@ export function ProgressPage() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('kpi');
   const [days, setDays] = useState<RangeDays>(30);
   const [customizeOpen, setCustomizeOpen] = useState(false);
+  const [showForecast, setShowForecast] = useState(true);
   const [toggleError, setToggleError] = useState<string | null>(null);
 
   const [logDate, setLogDate] = useState<string>(() => todayIsoDate());
@@ -228,31 +233,76 @@ export function ProgressPage() {
     if (!history) return [];
 
     const map = new Map<string, WeightChartPoint>();
+    const ensurePoint = (date: string): WeightChartPoint => {
+      let existing = map.get(date);
+      if (!existing) {
+        existing = {
+          date,
+          label: shortDateLabel(date),
+          actual: null,
+          avg7d: null,
+          predicted: null,
+          projectedActual: null,
+          projectedPlanned: null,
+        };
+        map.set(date, existing);
+      }
+      return existing;
+    };
+
     for (const entry of history.entries) {
-      map.set(entry.log_date, {
-        date: entry.log_date,
-        label: shortDateLabel(entry.log_date),
-        actual: Number(displayWeightValue(entry.weight_kg, unitSystem).toFixed(1)),
-        avg7d: null,
-      });
+      ensurePoint(entry.log_date).actual = Number(
+        displayWeightValue(entry.weight_kg, unitSystem).toFixed(1),
+      );
     }
     for (const avg of history.moving_avg_7d) {
-      const existing = map.get(avg.log_date);
-      const val = Number(displayWeightValue(avg.avg_weight_kg, unitSystem).toFixed(1));
-      if (existing) {
-        existing.avg7d = val;
-      } else {
-        map.set(avg.log_date, {
-          date: avg.log_date,
-          label: shortDateLabel(avg.log_date),
-          actual: null,
-          avg7d: val,
-        });
+      ensurePoint(avg.log_date).avg7d = Number(
+        displayWeightValue(avg.avg_weight_kg, unitSystem).toFixed(1),
+      );
+    }
+
+    const trajectory = history.prediction?.trajectory ?? [];
+    for (const point of trajectory) {
+      const target = ensurePoint(point.log_date);
+      if (point.predicted_weight_kg !== null) {
+        target.predicted = Number(
+          displayWeightValue(point.predicted_weight_kg, unitSystem).toFixed(1),
+        );
+      }
+      if (showForecast) {
+        if (point.projected_actual_kg !== null) {
+          target.projectedActual = Number(
+            displayWeightValue(point.projected_actual_kg, unitSystem).toFixed(1),
+          );
+        }
+        if (point.projected_planned_kg !== null) {
+          target.projectedPlanned = Number(
+            displayWeightValue(point.projected_planned_kg, unitSystem).toFixed(1),
+          );
+        }
+      }
+    }
+
+    // Anchor forecast projection lines to the last 7d moving average point so lines connect smoothly.
+    if (showForecast && trajectory.some((p) => p.projected_actual_kg !== null || p.projected_planned_kg !== null)) {
+      const sortedAvg = [...history.moving_avg_7d].sort((a, b) =>
+        a.log_date.localeCompare(b.log_date),
+      );
+      const lastAvg = sortedAvg[sortedAvg.length - 1];
+      if (lastAvg) {
+        const anchor = ensurePoint(lastAvg.log_date);
+        const anchorVal = Number(displayWeightValue(lastAvg.avg_weight_kg, unitSystem).toFixed(1));
+        if (anchor.projectedActual === null && trajectory.some((p) => p.projected_actual_kg !== null)) {
+          anchor.projectedActual = anchorVal;
+        }
+        if (anchor.projectedPlanned === null && trajectory.some((p) => p.projected_planned_kg !== null)) {
+          anchor.projectedPlanned = anchorVal;
+        }
       }
     }
 
     return Array.from(map.values()).sort((a, b) => a.date.localeCompare(b.date));
-  }, [weightQuery.data, unitSystem]);
+  }, [weightQuery.data, unitSystem, showForecast]);
 
   const sortedEntries = useMemo(() => {
     const list = weightQuery.data?.entries ?? [];
@@ -693,28 +743,62 @@ export function ProgressPage() {
             onCustomize={() => setCustomizeOpen(true)}
           />
 
+          {/* Actual vs. Predicted Weight Trend */}
+          <WeightPredictionCard
+            prediction={weightQuery.data?.prediction}
+            unitSystem={unitSystem}
+          />
+
           {/* Weight Chart */}
           <div className="rounded-lg border border-zinc-200 bg-white p-4 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
-            <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-                Weight ({weightUnitLabel}) — Last {days} Days
-              </h2>
-              <div className="flex flex-wrap items-center gap-4 text-xs text-zinc-500 dark:text-zinc-400">
-                <span className="flex items-center gap-1.5">
-                  <span className="h-2 w-2 rounded-full bg-zinc-500 dark:bg-zinc-400" />
-                  Entry
-                </span>
-                <span className="flex items-center gap-1.5">
-                  <span className="h-0.5 w-4 bg-emerald-500" />
-                  7d Avg
-                </span>
-                {goalWeightDisplay !== null && (
-                  <span className="flex items-center gap-1.5 tabular-nums">
-                    <span className="h-0.5 w-4 border-t-2 border-dashed border-amber-500" />
-                    Goal ({goalWeightDisplay.toFixed(1)} {weightUnitLabel})
+            <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                  Weight ({weightUnitLabel}) — Last {days} Days
+                </h2>
+                <div className="mt-1.5 flex flex-wrap items-center gap-3 text-xs text-zinc-500 dark:text-zinc-400">
+                  <span className="flex items-center gap-1.5">
+                    <span className="h-2 w-2 rounded-full bg-zinc-500 dark:bg-zinc-400" />
+                    Entry
                   </span>
-                )}
+                  <span className="flex items-center gap-1.5">
+                    <span className="h-0.5 w-4 bg-emerald-500" />
+                    7d Avg
+                  </span>
+                  <span className="flex items-center gap-1.5">
+                    <span className="h-0.5 w-4 border-t-2 border-dashed border-sky-400" />
+                    Predicted
+                  </span>
+                  {showForecast && (
+                    <>
+                      <span className="flex items-center gap-1.5">
+                        <span className="h-0.5 w-4 border-t-2 border-dotted border-emerald-500" />
+                        +30d Actual Pace
+                      </span>
+                      <span className="flex items-center gap-1.5">
+                        <span className="h-0.5 w-4 border-t-2 border-dotted border-sky-400" />
+                        +30d Planned
+                      </span>
+                    </>
+                  )}
+                  {goalWeightDisplay !== null && (
+                    <span className="flex items-center gap-1.5 tabular-nums">
+                      <span className="h-0.5 w-4 border-t-2 border-dashed border-amber-500" />
+                      Goal ({goalWeightDisplay.toFixed(1)} {weightUnitLabel})
+                    </span>
+                  )}
+                </div>
               </div>
+
+              <label className="inline-flex cursor-pointer items-center gap-2 rounded-md border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-xs font-medium text-zinc-700 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-300">
+                <input
+                  type="checkbox"
+                  checked={showForecast}
+                  onChange={(e) => setShowForecast(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded-sm border-zinc-300 text-emerald-600 accent-emerald-600"
+                />
+                <span>Show +30d Forecast</span>
+              </label>
             </div>
 
             {weightQuery.isPending ? (
@@ -759,7 +843,16 @@ export function ProgressPage() {
                       const display = Number.isFinite(num)
                         ? `${num.toFixed(1)} ${weightUnitLabel}`
                         : String(value ?? '');
-                      const label = name === 'avg7d' ? '7d Moving Avg' : 'Weight';
+                      const label =
+                        name === 'avg7d'
+                          ? '7d Moving Avg'
+                          : name === 'predicted'
+                            ? 'Predicted (Calories/Plan)'
+                            : name === 'projectedActual'
+                              ? '+30d Forecast (Actual Pace)'
+                              : name === 'projectedPlanned'
+                                ? '+30d Forecast (Planned)'
+                                : 'Weight';
                       return [display, label];
                     }}
                   />
@@ -770,6 +863,40 @@ export function ProgressPage() {
                       strokeDasharray="4 4"
                       strokeWidth={1.5}
                     />
+                  )}
+                  <Line
+                    type="monotone"
+                    dataKey="predicted"
+                    stroke="#38bdf8"
+                    strokeWidth={2}
+                    strokeDasharray="6 4"
+                    dot={false}
+                    connectNulls
+                    isAnimationActive={false}
+                  />
+                  {showForecast && (
+                    <>
+                      <Line
+                        type="monotone"
+                        dataKey="projectedActual"
+                        stroke="#10b981"
+                        strokeWidth={2}
+                        strokeDasharray="2 4"
+                        dot={false}
+                        connectNulls
+                        isAnimationActive={false}
+                      />
+                      <Line
+                        type="monotone"
+                        dataKey="projectedPlanned"
+                        stroke="#38bdf8"
+                        strokeWidth={2}
+                        strokeDasharray="2 4"
+                        dot={false}
+                        connectNulls
+                        isAnimationActive={false}
+                      />
+                    </>
                   )}
                   <Line
                     type="monotone"

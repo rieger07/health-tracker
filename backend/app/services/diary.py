@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.models.food import Food, FoodPortion, Nutrient
 from app.models.log import FastingSession, FoodLog, WeightLog
-from app.models.user import User, UserCarbSettings, UserGoal
+from app.models.user import User, UserBodyProfile, UserCarbSettings, UserGoal, UserGoalPlan
 from app.routers.goals import (
     build_user_goal_out,
     compute_net_carbs,
@@ -34,6 +34,8 @@ from app.schemas.diary import (
     WeightHistoryOut,
     WeightLogCreateIn,
     WeightMovingAvgPoint,
+    WeightPredictionOut,
+    WeightTrajectoryPoint,
 )
 from app.services.images import get_food_image_urls_map
 from app.services.nutrients import (
@@ -41,6 +43,7 @@ from app.services.nutrients import (
     get_effective_daily_value,
     resolve_user_dri_context,
 )
+from app.services.profile import KCAL_PER_KG, compute_body_metrics
 from app.services.recipes import (
     OPTIONAL_MACROS,
     REQUIRED_MACROS,
@@ -926,6 +929,363 @@ def get_nutrition_stats(
     )
 
 
+def _compute_weight_prediction(
+    db: Session,
+    user: User,
+    visible_entries: list[WeightLog],
+    moving_avg_points: list[WeightMovingAvgPoint],
+) -> WeightPredictionOut:
+    n = len(visible_entries)
+    profile = db.scalar(
+        select(UserBodyProfile).where(UserBodyProfile.user_id == user.id)
+    )
+    goal_plan = db.scalar(
+        select(UserGoalPlan).where(UserGoalPlan.user_id == user.id)
+    )
+
+    formula_tdee_kcal: float | None = None
+    goal_weight_kg: float | None = None
+    if profile is not None:
+        goal_weight_kg = (
+            float(profile.goal_weight_kg) if profile.goal_weight_kg is not None else None
+        )
+        metrics = compute_body_metrics(db, profile)
+        if metrics.tdee_kcal is not None and metrics.tdee_kcal > 0:
+            formula_tdee_kcal = float(metrics.tdee_kcal)
+
+    goal_type: str | None = goal_plan.goal_type if goal_plan is not None else None
+    planned_rate_kg_per_month: float | None = None
+    planned_rate_kg_per_week: float | None = None
+    if goal_plan is not None and goal_type in ("lose", "gain", "maintain"):
+        pace = float(goal_plan.pace_kg_per_month or 0.0)
+        if goal_type == "lose":
+            planned_rate_kg_per_month = round(-abs(pace), 2)
+        elif goal_type == "gain":
+            planned_rate_kg_per_month = round(abs(pace), 2)
+        else:
+            planned_rate_kg_per_month = 0.0
+        planned_rate_kg_per_week = round(planned_rate_kg_per_month * 7.0 / 30.0, 3)
+
+    if n == 0:
+        return WeightPredictionOut(
+            confidence="insufficient",
+            span_days=0,
+            weight_entries_count=0,
+            calorie_logged_days=0,
+            formula_tdee_kcal=formula_tdee_kcal,
+            planned_rate_kg_per_week=planned_rate_kg_per_week,
+            planned_rate_kg_per_month=planned_rate_kg_per_month,
+            behavior_status="insufficient_data",
+            behavior_summary="Log at least 2 weigh-ins spanning 3+ days to unlock trend and pace predictions.",
+            predicted_basis="none",
+            trajectory=[],
+        )
+
+    first_date = moving_avg_points[0].log_date
+    last_date = moving_avg_points[-1].log_date
+    span_days = (last_date - first_date).days
+    start_trend = moving_avg_points[0].avg_weight_kg
+    current_trend = moving_avg_points[-1].avg_weight_kg
+
+    # Gather logged daily calories in [first_date, last_date], counting fasting days as 0 kcal when unlogged.
+    daily_kcal: dict[date, float] = {}
+    food_logs = db.scalars(
+        select(FoodLog).where(
+            FoodLog.user_id == user.id,
+            FoodLog.log_date >= first_date,
+            FoodLog.log_date <= last_date,
+        )
+    ).all()
+    for log in food_logs:
+        daily_kcal[log.log_date] = daily_kcal.get(log.log_date, 0.0) + float(
+            log.calories_kcal or 0.0
+        )
+
+    fasting_dates = {
+        d
+        for d in db.scalars(
+            select(FastingSession.fast_date).where(
+                FastingSession.user_id == user.id,
+                FastingSession.is_fasting_day.is_(True),
+                FastingSession.fast_date.is_not(None),
+                FastingSession.fast_date >= first_date,
+                FastingSession.fast_date <= last_date,
+            )
+        ).all()
+        if d is not None
+    }
+    for fd in fasting_dates:
+        if fd not in daily_kcal:
+            daily_kcal[fd] = 0.0
+
+    calorie_logged_days = len(daily_kcal)
+    avg_daily_intake_kcal = (
+        round(sum(daily_kcal.values()) / calorie_logged_days, 1)
+        if calorie_logged_days > 0
+        else None
+    )
+
+    if n < 2 or span_days < 3:
+        confidence = "insufficient"
+    elif n < 4 or span_days < 7:
+        confidence = "low"
+    elif n < 7 or span_days < 14:
+        confidence = "medium"
+    else:
+        confidence = "high"
+
+    observed_change_kg = round(current_trend - start_trend, 2) if n >= 2 else None
+
+    slope_kg_per_day: float | None = None
+    actual_rate_kg_per_week: float | None = None
+    actual_rate_kg_per_month: float | None = None
+    if n >= 2 and span_days >= 3:
+        xs = [(p.log_date - first_date).days for p in moving_avg_points]
+        ys = [p.avg_weight_kg for p in moving_avg_points]
+        mean_x = sum(xs) / n
+        mean_y = sum(ys) / n
+        denom = sum((x - mean_x) ** 2 for x in xs)
+        if denom > 0:
+            slope_kg_per_day = sum(
+                (x - mean_x) * (y - mean_y) for x, y in zip(xs, ys)
+            ) / denom
+            actual_rate_kg_per_week = round(slope_kg_per_day * 7.0, 3)
+            actual_rate_kg_per_month = round(slope_kg_per_day * 30.0, 2)
+
+    predicted_basis = "none"
+    predicted_rate_kg_per_week: float | None = None
+    predicted_rate_kg_per_month: float | None = None
+    predicted_change_kg: float | None = None
+    avg_daily_balance_kcal: float | None = None
+
+    if (
+        formula_tdee_kcal is not None
+        and avg_daily_intake_kcal is not None
+        and calorie_logged_days >= 3
+        and span_days >= 1
+    ):
+        predicted_basis = "calories"
+        avg_daily_balance_kcal = avg_daily_intake_kcal - formula_tdee_kcal
+        predicted_rate_kg_per_week = round(
+            (avg_daily_balance_kcal * 7.0) / KCAL_PER_KG, 3
+        )
+        predicted_rate_kg_per_month = round(
+            (avg_daily_balance_kcal * 30.0) / KCAL_PER_KG, 2
+        )
+        predicted_change_kg = round(
+            (avg_daily_balance_kcal * span_days) / KCAL_PER_KG, 2
+        )
+    elif planned_rate_kg_per_week is not None and span_days >= 1:
+        predicted_basis = "plan"
+        predicted_rate_kg_per_week = planned_rate_kg_per_week
+        predicted_rate_kg_per_month = planned_rate_kg_per_month
+        predicted_change_kg = round(
+            (planned_rate_kg_per_week / 7.0) * span_days, 2
+        )
+
+    observed_tdee_kcal: float | None = None
+    tdee_variance_kcal: float | None = None
+    if (
+        span_days >= 7
+        and n >= 3
+        and calorie_logged_days >= 4
+        and avg_daily_intake_kcal is not None
+        and slope_kg_per_day is not None
+    ):
+        raw_obs = avg_daily_intake_kcal - slope_kg_per_day * KCAL_PER_KG
+        observed_tdee_kcal = float(round(max(800.0, min(6000.0, raw_obs))))
+        if formula_tdee_kcal is not None:
+            tdee_variance_kcal = round(observed_tdee_kcal - formula_tdee_kcal, 0)
+
+    # Behavior classification
+    reference_rate = (
+        predicted_rate_kg_per_week
+        if predicted_rate_kg_per_week is not None
+        else planned_rate_kg_per_week
+    )
+    tol = 0.15
+    variance_note = ""
+    if tdee_variance_kcal is not None:
+        direction_word = "above" if tdee_variance_kcal >= 0 else "below"
+        variance_note = (
+            f" Observed burn is ~{abs(tdee_variance_kcal):.0f} kcal/day "
+            f"{direction_word} formula TDEE."
+        )
+
+    if actual_rate_kg_per_week is None:
+        behavior_status = "insufficient_data"
+        behavior_summary = (
+            "Log at least 2 weigh-ins spanning 3+ days to unlock trend and pace predictions."
+        )
+    elif reference_rate is None:
+        behavior_status = "on_track"
+        behavior_summary = (
+            f"Observed trend is {actual_rate_kg_per_week:+.2f} kg/week across {span_days} days.{variance_note}"
+        )
+    elif reference_rate < -0.05 or goal_type == "lose":
+        if actual_rate_kg_per_week > 0.10:
+            behavior_status = "opposite"
+            behavior_summary = (
+                f"Weight is trending up ({actual_rate_kg_per_week:+.2f} kg/wk) against a loss target.{variance_note}"
+            )
+        elif actual_rate_kg_per_week < reference_rate - tol:
+            behavior_status = "ahead"
+            behavior_summary = (
+                f"Losing faster than predicted ({actual_rate_kg_per_week:+.2f} vs {reference_rate:+.2f} kg/wk).{variance_note}"
+            )
+        elif actual_rate_kg_per_week > reference_rate + tol:
+            behavior_status = "slower"
+            behavior_summary = (
+                f"Losing slower than predicted ({actual_rate_kg_per_week:+.2f} vs {reference_rate:+.2f} kg/wk).{variance_note}"
+            )
+        else:
+            behavior_status = "on_track"
+            behavior_summary = (
+                f"Tracking right on pace ({actual_rate_kg_per_week:+.2f} vs {reference_rate:+.2f} kg/wk).{variance_note}"
+            )
+    elif reference_rate > 0.05 or goal_type == "gain":
+        if actual_rate_kg_per_week < -0.10:
+            behavior_status = "opposite"
+            behavior_summary = (
+                f"Weight is trending down ({actual_rate_kg_per_week:+.2f} kg/wk) against a gain target.{variance_note}"
+            )
+        elif actual_rate_kg_per_week > reference_rate + tol:
+            behavior_status = "ahead"
+            behavior_summary = (
+                f"Gaining faster than predicted ({actual_rate_kg_per_week:+.2f} vs {reference_rate:+.2f} kg/wk).{variance_note}"
+            )
+        elif actual_rate_kg_per_week < reference_rate - tol:
+            behavior_status = "slower"
+            behavior_summary = (
+                f"Gaining slower than predicted ({actual_rate_kg_per_week:+.2f} vs {reference_rate:+.2f} kg/wk).{variance_note}"
+            )
+        else:
+            behavior_status = "on_track"
+            behavior_summary = (
+                f"Tracking right on pace ({actual_rate_kg_per_week:+.2f} vs {reference_rate:+.2f} kg/wk).{variance_note}"
+            )
+    else:
+        if abs(actual_rate_kg_per_week - reference_rate) <= tol:
+            behavior_status = "on_track"
+            behavior_summary = (
+                f"Weight is steady ({actual_rate_kg_per_week:+.2f} kg/wk) near maintenance.{variance_note}"
+            )
+        else:
+            behavior_status = "opposite"
+            behavior_summary = (
+                f"Weight is drifting ({actual_rate_kg_per_week:+.2f} kg/wk) away from maintenance.{variance_note}"
+            )
+
+    # Goal ETA dates
+    projected_months_to_goal: float | None = None
+    projected_goal_date: date | None = None
+    planned_goal_date: date | None = None
+    if goal_weight_kg is not None:
+        delta_to_goal = goal_weight_kg - current_trend
+        if (
+            actual_rate_kg_per_month is not None
+            and abs(actual_rate_kg_per_month) > 0.01
+            and delta_to_goal * actual_rate_kg_per_month > 0
+        ):
+            months = delta_to_goal / actual_rate_kg_per_month
+            if 0 < months <= 120.0:
+                projected_months_to_goal = round(months, 1)
+                projected_goal_date = last_date + timedelta(
+                    days=int(round(months * 30.0))
+                )
+        if (
+            planned_rate_kg_per_month is not None
+            and abs(planned_rate_kg_per_month) > 0.01
+            and delta_to_goal * planned_rate_kg_per_month > 0
+        ):
+            p_months = delta_to_goal / planned_rate_kg_per_month
+            if 0 < p_months <= 120.0:
+                planned_goal_date = last_date + timedelta(
+                    days=int(round(p_months * 30.0))
+                )
+
+    # Historical + future trajectory
+    trajectory: list[WeightTrajectoryPoint] = []
+    running_pred = start_trend
+    prev_day = first_date
+    for point in moving_avg_points:
+        pred_val: float | None = None
+        if (
+            predicted_basis == "calories"
+            and formula_tdee_kcal is not None
+            and avg_daily_intake_kcal is not None
+        ):
+            day_cursor = prev_day
+            while day_cursor < point.log_date:
+                intake = daily_kcal.get(day_cursor, avg_daily_intake_kcal)
+                running_pred += (intake - formula_tdee_kcal) / KCAL_PER_KG
+                day_cursor += timedelta(days=1)
+            prev_day = point.log_date
+            pred_val = round(running_pred, 2)
+        elif predicted_basis == "plan" and planned_rate_kg_per_week is not None:
+            elapsed = (point.log_date - first_date).days
+            pred_val = round(
+                start_trend + (planned_rate_kg_per_week / 7.0) * elapsed, 2
+            )
+
+        trajectory.append(
+            WeightTrajectoryPoint(
+                log_date=point.log_date,
+                predicted_weight_kg=pred_val,
+            )
+        )
+
+    for offset_days in (7, 14, 21, 30):
+        proj_actual = (
+            round(current_trend + slope_kg_per_day * offset_days, 2)
+            if slope_kg_per_day is not None
+            else None
+        )
+        proj_planned = (
+            round(
+                current_trend + (planned_rate_kg_per_week / 7.0) * offset_days, 2
+            )
+            if planned_rate_kg_per_week is not None
+            else None
+        )
+        if proj_actual is not None or proj_planned is not None:
+            trajectory.append(
+                WeightTrajectoryPoint(
+                    log_date=last_date + timedelta(days=offset_days),
+                    projected_actual_kg=proj_actual,
+                    projected_planned_kg=proj_planned,
+                )
+            )
+
+    return WeightPredictionOut(
+        confidence=confidence,  # type: ignore[arg-type]
+        span_days=span_days,
+        weight_entries_count=n,
+        calorie_logged_days=calorie_logged_days,
+        start_trend_weight_kg=round(start_trend, 2),
+        current_trend_weight_kg=round(current_trend, 2),
+        observed_change_kg=observed_change_kg,
+        predicted_change_kg=predicted_change_kg,
+        actual_rate_kg_per_week=actual_rate_kg_per_week,
+        actual_rate_kg_per_month=actual_rate_kg_per_month,
+        predicted_rate_kg_per_week=predicted_rate_kg_per_week,
+        predicted_rate_kg_per_month=predicted_rate_kg_per_month,
+        planned_rate_kg_per_week=planned_rate_kg_per_week,
+        planned_rate_kg_per_month=planned_rate_kg_per_month,
+        avg_daily_intake_kcal=avg_daily_intake_kcal,
+        formula_tdee_kcal=formula_tdee_kcal,
+        observed_tdee_kcal=observed_tdee_kcal,
+        tdee_variance_kcal=tdee_variance_kcal,
+        projected_months_to_goal=projected_months_to_goal,
+        projected_goal_date=projected_goal_date,
+        planned_goal_date=planned_goal_date,
+        behavior_status=behavior_status,  # type: ignore[arg-type]
+        behavior_summary=behavior_summary,
+        predicted_basis=predicted_basis,  # type: ignore[arg-type]
+        trajectory=trajectory,
+    )
+
+
 def get_weight_history(db: Session, user: User, days: int) -> WeightHistoryOut:
     start_date = date.today() - timedelta(days=days - 1)
     window_start = start_date - timedelta(days=6)
@@ -955,9 +1315,12 @@ def get_weight_history(db: Session, user: User, days: int) -> WeightHistoryOut:
             )
         )
 
+    prediction = _compute_weight_prediction(db, user, visible_entries, moving_avg_points)
+
     return WeightHistoryOut(
         entries=[WeightEntryOut.model_validate(e) for e in visible_entries],
         moving_avg_7d=moving_avg_points,
+        prediction=prediction,
     )
 
 

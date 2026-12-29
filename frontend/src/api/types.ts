@@ -353,9 +353,56 @@ export interface WeightMovingAvgPoint {
   avg_weight_kg: number;
 }
 
+export type WeightPredictionConfidence = 'insufficient' | 'low' | 'medium' | 'high';
+
+export type WeightBehaviorStatus =
+  | 'insufficient_data'
+  | 'ahead'
+  | 'on_track'
+  | 'slower'
+  | 'opposite';
+
+export type WeightPredictedBasis = 'calories' | 'plan' | 'none';
+
+export interface WeightTrajectoryPoint {
+  log_date: string;
+  predicted_weight_kg: number | null;
+  projected_actual_kg: number | null;
+  projected_planned_kg: number | null;
+}
+
+export interface WeightPrediction {
+  confidence: WeightPredictionConfidence;
+  span_days: number;
+  weight_entries_count: number;
+  calorie_logged_days: number;
+  start_trend_weight_kg: number | null;
+  current_trend_weight_kg: number | null;
+  observed_change_kg: number | null;
+  predicted_change_kg: number | null;
+  actual_rate_kg_per_week: number | null;
+  actual_rate_kg_per_month: number | null;
+  predicted_rate_kg_per_week: number | null;
+  predicted_rate_kg_per_month: number | null;
+  planned_rate_kg_per_week: number | null;
+  planned_rate_kg_per_month: number | null;
+  avg_daily_intake_kcal: number | null;
+  formula_tdee_kcal: number | null;
+  observed_tdee_kcal: number | null;
+  tdee_variance_kcal: number | null;
+  projected_months_to_goal: number | null;
+  projected_goal_date: string | null;
+  planned_goal_date: string | null;
+  behavior_status: WeightBehaviorStatus;
+  behavior_summary: string;
+  predicted_basis: WeightPredictedBasis;
+  trajectory: WeightTrajectoryPoint[];
+}
+
 export interface WeightHistoryOut {
   entries: WeightEntry[];
   moving_avg_7d: WeightMovingAvgPoint[];
+  prediction?: WeightPrediction;
 }
 
 export interface WeightCreateInput {
