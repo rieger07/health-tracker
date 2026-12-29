@@ -324,6 +324,8 @@ export interface DailyDiaryOut {
   meals: Record<MealSlot, FoodLogEntry[]>;
   micronutrients: MicroSummaryItem[];
   entry_count: number;
+  dri_basis?: 'nih_dri' | 'fda_dv';
+  dri_label?: string | null;
 }
 
 export interface DailySummaryPoint {
@@ -576,6 +578,8 @@ export interface NutritionStatsOut {
   daily: DailyKpiPoint[];
   micronutrient_averages: MicroTrendItem[];
   fasting_days_count?: number;
+  dri_basis?: 'nih_dri' | 'fda_dv';
+  dri_label?: string | null;
 }
 
 export type SexOption = 'male' | 'female' | 'unspecified';

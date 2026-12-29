@@ -16,8 +16,12 @@ from app.schemas.supplements import (
 )
 from app.services.diary import create_food_log
 from app.services.images import get_food_image_urls_map
+from app.services.nutrients import (
+    compute_percent_for_dv,
+    get_effective_daily_value,
+    resolve_user_dri_context,
+)
 from app.services.recipes import (
-    compute_percent_dv_safe,
     format_quantity,
     get_accessible_food,
     resolve_food_unit,
@@ -64,6 +68,8 @@ def _resolve_stack_item_unit(
 def _compute_top_nutrients(
     food: Food,
     basis_factor: float,
+    sex: str = "unspecified",
+    age: int | None = None,
 ) -> tuple[int, list[str]]:
     scored: list[tuple[float, float, str, str]] = []
     for fn in food.nutrient_values:
@@ -73,7 +79,8 @@ def _compute_top_nutrients(
         scaled = float(fn.amount_per_basis or 0.0) * basis_factor
         if scaled <= 0:
             continue
-        pct_dv = compute_percent_dv_safe(nutrient, scaled)
+        effective_dv = get_effective_daily_value(nutrient, sex, age)
+        pct_dv = compute_percent_for_dv(scaled, effective_dv)
         if pct_dv is not None:
             label = f"{nutrient.name} {round(pct_dv)}% DV"
             sort_pct = float(pct_dv)
@@ -91,12 +98,14 @@ def _serialize_stack_item(
     item: UserSupplementStackItem,
     food: Food,
     image_url: str | None,
+    sex: str = "unspecified",
+    age: int | None = None,
 ) -> SupplementStackItemOut:
     qty, unit_type, portion_id, factor, unit_label = _resolve_stack_item_unit(
         db, food, item
     )
     calories = round(float(food.calories_kcal or 0.0) * factor, 1)
-    micro_count, top_nutrients = _compute_top_nutrients(food, factor)
+    micro_count, top_nutrients = _compute_top_nutrients(food, factor, sex=sex, age=age)
     return SupplementStackItemOut(
         id=item.id,
         food_id=food.id,
@@ -162,13 +171,18 @@ def list_supplement_stack(db: Session, user: User) -> list[SupplementStackItemOu
     image_urls = get_food_image_urls_map(
         db, list(foods_map.keys()), user.id, shared_owner_ids=shared_owner_ids
     )
+    sex, age, _dri_basis, _dri_label = resolve_user_dri_context(db, user.id)
 
     out: list[SupplementStackItemOut] = []
     for item in items:
         food = foods_map.get(item.food_id)
         if food is None:
             continue
-        out.append(_serialize_stack_item(db, item, food, image_urls.get(food.id)))
+        out.append(
+            _serialize_stack_item(
+                db, item, food, image_urls.get(food.id), sex=sex, age=age
+            )
+        )
     return out
 
 
@@ -222,7 +236,10 @@ def upsert_supplement_stack_item(
     image_urls = get_food_image_urls_map(
         db, [food.id], user.id, shared_owner_ids=shared_owner_ids
     )
-    return _serialize_stack_item(db, existing, food, image_urls.get(food.id))
+    sex, age, _dri_basis, _dri_label = resolve_user_dri_context(db, user.id)
+    return _serialize_stack_item(
+        db, existing, food, image_urls.get(food.id), sex=sex, age=age
+    )
 
 
 def delete_supplement_stack_item(

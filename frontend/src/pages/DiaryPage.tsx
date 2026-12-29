@@ -938,6 +938,8 @@ export function DiaryPage() {
           <MicroBreakdown
             micronutrients={diary.micronutrients}
             totalEntries={diary.entry_count}
+            driBasis={diary.dri_basis}
+            driLabel={diary.dri_label}
           />
 
           {/* Meal Sections */}

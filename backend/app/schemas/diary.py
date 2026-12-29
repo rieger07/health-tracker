@@ -101,6 +101,8 @@ class DailyDiaryOut(BaseModel):
     meals: DailyMealsOut
     micronutrients: list[DailyMicronutrientOut]
     entry_count: int
+    dri_basis: Literal["nih_dri", "fda_dv"] = "fda_dv"
+    dri_label: str = "FDA Daily Values"
 
 
 class CopyDayRequest(BaseModel):
@@ -202,6 +204,8 @@ class NutritionStatsOut(BaseModel):
     kpis: list[KpiMetricSummary]
     daily: list[DailyKpiPoint]
     micronutrient_averages: list[MicroTrendItem]
+    dri_basis: Literal["nih_dri", "fda_dv"] = "fda_dv"
+    dri_label: str = "FDA Daily Values"
 
 
 class WeightLogCreateIn(BaseModel):

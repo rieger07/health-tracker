@@ -785,7 +785,8 @@ export function KpiTrendsPanel({ days, visibleMetrics }: KpiTrendsPanelProps) {
                 Micronutrient Averages
               </h2>
               <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                Sorted by biggest gap first (% Daily Value across logged days).
+                Sorted by biggest gap first (% Daily Value ·{' '}
+                {stats.dri_label ?? 'FDA Daily Values'}).
               </p>
             </div>
             {stats.micronutrient_averages.length > 10 && (

@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { ChevronDown, ChevronUp, FlaskConical } from 'lucide-react';
 import type { MicroSummaryItem } from '../api/types';
 
@@ -6,6 +7,8 @@ export interface MicroBreakdownProps {
   micronutrients: MicroSummaryItem[];
   totalEntries: number;
   defaultExpanded?: boolean;
+  driBasis?: 'nih_dri' | 'fda_dv';
+  driLabel?: string | null;
 }
 
 const CATEGORY_ORDER = ['vitamin', 'mineral', 'lipid', 'other'] as const;
@@ -28,6 +31,8 @@ export function MicroBreakdown({
   micronutrients,
   totalEntries,
   defaultExpanded = false,
+  driBasis,
+  driLabel,
 }: MicroBreakdownProps) {
   const [expanded, setExpanded] = useState(defaultExpanded);
 
@@ -71,6 +76,7 @@ export function MicroBreakdown({
               {micronutrients.length === 0
                 ? 'No micronutrient data logged yet'
                 : `${micronutrients.length} nutrients reported`}
+              {driLabel ? ` · ${driLabel}` : ''}
             </p>
           </div>
         </div>
@@ -91,6 +97,18 @@ export function MicroBreakdown({
 
       {expanded && (
         <div className="border-t border-zinc-200 px-4 py-4 dark:border-zinc-800">
+          {driBasis === 'fda_dv' && (
+            <p className="mb-3 rounded-md border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs text-zinc-600 dark:border-zinc-800 dark:bg-zinc-950/60 dark:text-zinc-400">
+              Using generic FDA Daily Values.{' '}
+              <Link
+                to="/settings#body-profile"
+                className="font-medium text-emerald-700 underline-offset-2 hover:underline dark:text-emerald-400"
+              >
+                Set sex and birth year
+              </Link>{' '}
+              for personalized NIH DRI targets.
+            </p>
+          )}
           {grouped.length === 0 ? (
             <p className="text-sm text-zinc-500 dark:text-zinc-400">
               Log foods with USDA or label micronutrient data to view daily %DV coverage.

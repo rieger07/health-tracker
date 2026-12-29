@@ -36,10 +36,14 @@ from app.schemas.diary import (
     WeightMovingAvgPoint,
 )
 from app.services.images import get_food_image_urls_map
+from app.services.nutrients import (
+    compute_percent_for_dv,
+    get_effective_daily_value,
+    resolve_user_dri_context,
+)
 from app.services.recipes import (
     OPTIONAL_MACROS,
     REQUIRED_MACROS,
-    compute_percent_dv_safe,
     get_accessible_food,
     resolve_food_unit,
 )
@@ -242,6 +246,7 @@ def get_daily_diary(db: Session, user: User, target_date: date) -> DailyDiaryOut
     )
 
     nutrient_map = {n.key: n for n in db.scalars(select(Nutrient))}
+    sex, age, dri_basis, dri_label = resolve_user_dri_context(db, user.id)
 
     micronutrients_out: list[DailyMicronutrientOut] = []
     for key, total_amount in micro_sums.items():
@@ -250,13 +255,13 @@ def get_daily_diary(db: Session, user: User, target_date: date) -> DailyDiaryOut
             name = nutrient.name
             unit = nutrient.unit
             category = nutrient.category
-            fda_dv = nutrient.fda_daily_value
-            percent_dv = compute_percent_dv_safe(nutrient, total_amount)
+            effective_dv = get_effective_daily_value(nutrient, sex, age)
+            percent_dv = compute_percent_for_dv(total_amount, effective_dv)
         else:
             name = key.replace("_", " ").title()
             unit = "mg"
             category = "other"
-            fda_dv = None
+            effective_dv = None
             percent_dv = None
 
         micronutrients_out.append(
@@ -266,7 +271,7 @@ def get_daily_diary(db: Session, user: User, target_date: date) -> DailyDiaryOut
                 unit=unit,
                 category=category,
                 total_amount=total_amount,
-                fda_daily_value=fda_dv,
+                fda_daily_value=effective_dv,
                 percent_dv=percent_dv,
                 entry_count=micro_counts[key],
                 total_entries=total_entries,
@@ -282,6 +287,8 @@ def get_daily_diary(db: Session, user: User, target_date: date) -> DailyDiaryOut
         meals=DailyMealsOut(**meals_map),
         micronutrients=micronutrients_out,
         entry_count=total_entries,
+        dri_basis=dri_basis,  # type: ignore[arg-type]
+        dri_label=dri_label,
     )
 
 
@@ -856,16 +863,10 @@ def get_nutrition_stats(
         ),
     ]
 
+    sex, age, dri_basis, dri_label = resolve_user_dri_context(db, user.id)
     micro_averages: list[MicroTrendItem] = []
     if logged_days > 0:
-        canonical_nutrients = list(
-            db.scalars(
-                select(Nutrient).where(
-                    Nutrient.fda_daily_value.is_not(None),
-                    Nutrient.fda_daily_value > 0,
-                )
-            )
-        )
+        canonical_nutrients = list(db.scalars(select(Nutrient)))
         seen_keys: set[str] = set()
         for dm in daily_micros.values():
             seen_keys.update(dm.keys())
@@ -873,8 +874,8 @@ def get_nutrition_stats(
         for nutrient in canonical_nutrients:
             if nutrient.key not in seen_keys:
                 continue
-            dv = float(nutrient.fda_daily_value or 0.0)
-            if dv <= 0:
+            effective_dv = get_effective_daily_value(nutrient, sex, age)
+            if effective_dv is None or effective_dv <= 0:
                 continue
             total_amount = sum(
                 daily_micros.get(d, {}).get(nutrient.key, 0.0) for d in by_date
@@ -882,10 +883,10 @@ def get_nutrition_stats(
             days_hit_80pct = sum(
                 1
                 for d in by_date
-                if daily_micros.get(d, {}).get(nutrient.key, 0.0) >= 0.8 * dv
+                if daily_micros.get(d, {}).get(nutrient.key, 0.0) >= 0.8 * effective_dv
             )
             avg_daily_amount = round(total_amount / logged_days, 2)
-            avg_percent_dv = round((avg_daily_amount / dv) * 100.0, 1)
+            avg_percent_dv = compute_percent_for_dv(avg_daily_amount, effective_dv)
             micro_averages.append(
                 MicroTrendItem(
                     key=nutrient.key,
@@ -893,7 +894,7 @@ def get_nutrition_stats(
                     unit=nutrient.unit,
                     category=nutrient.category,
                     avg_daily_amount=avg_daily_amount,
-                    fda_daily_value=dv,
+                    fda_daily_value=effective_dv,
                     avg_percent_dv=avg_percent_dv,
                     days_hit_80pct=days_hit_80pct,
                     logged_days=logged_days,
@@ -920,6 +921,8 @@ def get_nutrition_stats(
         kpis=kpis,
         daily=daily_points,
         micronutrient_averages=micro_averages,
+        dri_basis=dri_basis,  # type: ignore[arg-type]
+        dri_label=dri_label,
     )
 
 
