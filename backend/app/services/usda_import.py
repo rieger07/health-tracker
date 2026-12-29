@@ -723,28 +723,91 @@ def _flush_usda_batch(
                     updated_at=now,
                 )
             )
-        db.execute(delete(FoodPortion).where(FoodPortion.food_id.in_(updated_ids)))
         db.execute(delete(FoodNutrient).where(FoodNutrient.food_id.in_(updated_ids)))
 
+    existing_portions_by_food: dict[int, list[tuple[int, str, float | None]]] = {}
+    if updated_ids:
+        for pid, fid, label, gram_weight in db.execute(
+            select(
+                FoodPortion.id,
+                FoodPortion.food_id,
+                FoodPortion.label,
+                FoodPortion.gram_weight,
+            ).where(FoodPortion.food_id.in_(updated_ids))
+        ).all():
+            existing_portions_by_food.setdefault(int(fid), []).append(
+                (
+                    int(pid),
+                    str(label),
+                    float(gram_weight) if gram_weight is not None else None,
+                )
+            )
+
     all_batch_items = new_items + updated_items
+    updated_id_set = set(updated_ids)
     portion_rows: list[dict[str, object]] = []
+    portion_updates: list[dict[str, object]] = []
+    obsolete_portion_ids: list[int] = []
     nutrient_rows: list[dict[str, object]] = []
     fts_rows: list[dict[str, object]] = []
 
     for item in all_batch_items:
         fid = int(item["food_id"])  # type: ignore[arg-type]
-        for p_idx, (label, gram_weight) in enumerate(
-            item["portions"]  # type: ignore[arg-type]
-        ):
-            portion_rows.append(
-                {
-                    "food_id": fid,
-                    "label": label,
-                    "gram_weight": gram_weight,
-                    "serving_multiplier": None,
-                    "is_default": (p_idx == 0),
-                }
-            )
+        new_portions: list[tuple[str, float]] = item["portions"]  # type: ignore[assignment]
+        if fid in updated_id_set:
+            existing_list = existing_portions_by_food.get(fid, [])
+            used_ids: set[int] = set()
+            for p_idx, (label, gram_weight) in enumerate(new_portions):
+                norm_label = label.strip().lower()
+                matched_id: int | None = None
+                for ex_id, ex_label, _ex_gw in existing_list:
+                    if ex_id not in used_ids and ex_label.strip().lower() == norm_label:
+                        matched_id = ex_id
+                        break
+                if matched_id is None:
+                    best_diff = 0.5
+                    for ex_id, _ex_label, ex_gw in existing_list:
+                        if ex_id in used_ids or ex_gw is None:
+                            continue
+                        diff = abs(ex_gw - gram_weight)
+                        if diff <= best_diff:
+                            best_diff = diff
+                            matched_id = ex_id
+                if matched_id is not None:
+                    used_ids.add(matched_id)
+                    portion_updates.append(
+                        {
+                            "portion_id": matched_id,
+                            "label": label,
+                            "gram_weight": gram_weight,
+                            "serving_multiplier": None,
+                            "is_default": (p_idx == 0),
+                        }
+                    )
+                else:
+                    portion_rows.append(
+                        {
+                            "food_id": fid,
+                            "label": label,
+                            "gram_weight": gram_weight,
+                            "serving_multiplier": None,
+                            "is_default": (p_idx == 0),
+                        }
+                    )
+            for ex_id, _ex_label, _ex_gw in existing_list:
+                if ex_id not in used_ids:
+                    obsolete_portion_ids.append(ex_id)
+        else:
+            for p_idx, (label, gram_weight) in enumerate(new_portions):
+                portion_rows.append(
+                    {
+                        "food_id": fid,
+                        "label": label,
+                        "gram_weight": gram_weight,
+                        "serving_multiplier": None,
+                        "is_default": (p_idx == 0),
+                    }
+                )
         for nutrient_id, amount_val in item["micros"].items():  # type: ignore[union-attr]
             nutrient_rows.append(
                 {
@@ -762,6 +825,19 @@ def _flush_usda_batch(
             }
         )
 
+    for upd in portion_updates:
+        db.execute(
+            update(FoodPortion)
+            .where(FoodPortion.id == int(upd["portion_id"]))  # type: ignore[arg-type]
+            .values(
+                label=upd["label"],
+                gram_weight=upd["gram_weight"],
+                serving_multiplier=upd["serving_multiplier"],
+                is_default=upd["is_default"],
+            )
+        )
+    if obsolete_portion_ids:
+        db.execute(delete(FoodPortion).where(FoodPortion.id.in_(obsolete_portion_ids)))
     if portion_rows:
         db.execute(insert(FoodPortion), portion_rows)
     if nutrient_rows:

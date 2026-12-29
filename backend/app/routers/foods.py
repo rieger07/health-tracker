@@ -684,14 +684,57 @@ def update_food(
         db.flush()
         _apply_portions(db, food, payload.portions, auto_defaults=False)
     elif serving_or_package_changed:
-        kept_portions = [
+        default_portions = [p for p in food.portions if p.is_default]
+        package_portions = [
             p
             for p in food.portions
-            if not p.is_default and "package" not in p.label.lower()
+            if not p.is_default and "package" in p.label.lower()
         ]
-        food.portions = kept_portions
-        db.flush()
-        _apply_portions(db, food, None, auto_defaults=True)
+        if food.serving_size_g is not None:
+            if default_portions:
+                target = default_portions[0]
+                target.label = food.serving_description or "1 serving"
+                target.gram_weight = food.serving_size_g
+                target.serving_multiplier = 1.0
+                target.is_default = True
+                for extra in default_portions[1:]:
+                    food.portions.remove(extra)
+            else:
+                db.add(
+                    FoodPortion(
+                        food_id=food.id,
+                        label=food.serving_description or "1 serving",
+                        gram_weight=food.serving_size_g,
+                        serving_multiplier=1.0,
+                        is_default=True,
+                    )
+                )
+        else:
+            for extra in default_portions:
+                food.portions.remove(extra)
+
+        if food.package_weight_g is not None:
+            if package_portions:
+                target = package_portions[0]
+                target.label = "1 package"
+                target.gram_weight = food.package_weight_g
+                target.serving_multiplier = food.servings_per_package
+                target.is_default = False
+                for extra in package_portions[1:]:
+                    food.portions.remove(extra)
+            else:
+                db.add(
+                    FoodPortion(
+                        food_id=food.id,
+                        label="1 package",
+                        gram_weight=food.package_weight_g,
+                        serving_multiplier=food.servings_per_package,
+                        is_default=False,
+                    )
+                )
+        else:
+            for extra in package_portions:
+                food.portions.remove(extra)
 
     if payload.micronutrients is not None:
         food.nutrient_values.clear()

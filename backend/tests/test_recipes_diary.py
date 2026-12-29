@@ -1454,3 +1454,140 @@ def test_nutrition_stats_empty_adherence_streaks_trends_and_isolation(
     bob_stats = client.get("/api/logs/stats?days=14").json()
     assert bob_stats["logged_days"] == 0
     assert bob_stats["daily"] == []
+
+
+def test_recipe_auto_heals_orphaned_portion_ids_on_get_and_put(
+    auth_client, db_session: Session
+) -> None:
+    client = auth_client()
+
+    eggs = _create_global_food(
+        db_session,
+        name="Eggs, whole",
+        calories_kcal=143.0,
+        protein_g=12.6,
+        carbs_g=0.7,
+        fat_g=9.5,
+        portions=[{"label": "1 large", "gram_weight": 50.0, "is_default": True}],
+    )
+    cheese = _create_global_food(
+        db_session,
+        name="Cheddar Cheese",
+        calories_kcal=403.0,
+        protein_g=25.0,
+        carbs_g=1.3,
+        fat_g=33.0,
+        portions=[{"label": "1 slice (28g)", "gram_weight": 28.0, "is_default": True}],
+    )
+
+    egg_portion_id = eggs.portions[0].id
+    cheese_portion_id = cheese.portions[0].id
+
+    # Create recipe with 3 large eggs (150g) + 2 slices cheese (56g)
+    create_resp = client.post(
+        "/api/recipes",
+        json={
+            "name": "Cheesy Eggs",
+            "servings_yield": 1,
+            "ingredients": [
+                {
+                    "ingredient_food_id": eggs.id,
+                    "quantity": 3,
+                    "unit_type": "portion",
+                    "portion_id": egg_portion_id,
+                },
+                {
+                    "ingredient_food_id": cheese.id,
+                    "quantity": 2,
+                    "unit_type": "portion",
+                    "portion_id": cheese_portion_id,
+                },
+            ],
+        },
+    )
+    assert create_resp.status_code == 201, create_resp.text
+    created = create_resp.json()
+    orig_kcal = created["total_macros"]["calories_kcal"]
+    assert orig_kcal == pytest.approx(1.5 * 143.0 + 0.56 * 403.0)
+
+    # New recipe with explicit portion_id=None must still return 400.
+    bad_create = client.post(
+        "/api/recipes",
+        json={
+            "name": "Broken New Recipe",
+            "servings_yield": 1,
+            "ingredients": [
+                {
+                    "ingredient_food_id": eggs.id,
+                    "quantity": 2,
+                    "unit_type": "portion",
+                    "portion_id": None,
+                }
+            ],
+        },
+    )
+    assert bad_create.status_code == 400
+
+    # Simulate USDA re-import deleting & recreating FoodPortion rows (ON DELETE SET NULL).
+    db_session.delete(eggs.portions[0])
+    db_session.delete(cheese.portions[0])
+    db_session.flush()
+
+    new_egg_portion = FoodPortion(
+        food_id=eggs.id, label="1 large", gram_weight=50.0, is_default=True
+    )
+    new_cheese_portion = FoodPortion(
+        food_id=cheese.id, label="1 cup shredded", gram_weight=113.0, is_default=False
+    )
+    db_session.add_all([new_egg_portion, new_cheese_portion])
+    db_session.commit()
+    db_session.refresh(new_egg_portion)
+    db_session.refresh(new_cheese_portion)
+    db_session.expire_all()
+
+    # GET auto-heals matching eggs portion and converts unmatched cheese portion to grams.
+    get_resp = client.get(f"/api/recipes/{created['id']}")
+    assert get_resp.status_code == 200, get_resp.text
+    ings_by_food = {i["ingredient_food_id"]: i for i in get_resp.json()["ingredients"]}
+
+    healed_egg = ings_by_food[eggs.id]
+    assert healed_egg["unit_type"] == "portion"
+    assert healed_egg["portion_id"] == new_egg_portion.id
+    assert healed_egg["unit_label"] == "3 × 1 large"
+
+    healed_cheese = ings_by_food[cheese.id]
+    assert healed_cheese["unit_type"] == "g"
+    assert healed_cheese["quantity"] == pytest.approx(56.0)
+    assert healed_cheese["portion_id"] is None
+    assert healed_cheese["unit_label"] == "56 g"
+
+    # PUT succeeds even when client submits orphaned { unit_type: "portion", portion_id: None }.
+    put_resp = client.put(
+        f"/api/recipes/{created['id']}",
+        json={
+            "name": "Cheesy Eggs Updated",
+            "servings_yield": 1,
+            "ingredients": [
+                {
+                    "ingredient_food_id": eggs.id,
+                    "quantity": 3,
+                    "unit_type": "portion",
+                    "portion_id": None,
+                },
+                {
+                    "ingredient_food_id": cheese.id,
+                    "quantity": 2,
+                    "unit_type": "portion",
+                    "portion_id": None,
+                },
+            ],
+        },
+    )
+    assert put_resp.status_code == 200, put_resp.text
+    updated = put_resp.json()
+    assert updated["name"] == "Cheesy Eggs Updated"
+    assert updated["total_macros"]["calories_kcal"] == pytest.approx(orig_kcal)
+    upd_ings = {i["ingredient_food_id"]: i for i in updated["ingredients"]}
+    assert upd_ings[eggs.id]["portion_id"] == new_egg_portion.id
+    assert upd_ings[cheese.id]["unit_type"] == "g"
+    assert upd_ings[cheese.id]["quantity"] == pytest.approx(56.0)

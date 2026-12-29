@@ -410,12 +410,47 @@ export function RecipeEditorPage() {
         instructions: instructions.trim() || null,
         servings_yield: servingsYield,
         total_cooked_weight_g: cookedWeight,
-        ingredients: ingredients.map((item) => ({
-          ingredient_food_id: item.ingredient_food_id,
-          quantity: item.quantity,
-          unit_type: item.unit_type,
-          portion_id: item.portion_id,
-        })),
+        ingredients: ingredients.map((item) => {
+          if (item.unit_type === 'portion' && item.portion_id === null) {
+            if (
+              item.resolved_grams !== null &&
+              item.resolved_grams !== undefined &&
+              item.resolved_grams > 0 &&
+              item.quantity > 0
+            ) {
+              const perUnitG = item.resolved_grams / item.quantity;
+              const tolerance = Math.max(0.5, 0.01 * perUnitG);
+              let bestMatch: { id: number; diff: number } | null = null;
+              for (const portion of item.foodDetail?.portions ?? []) {
+                if (portion.gram_weight === null || portion.gram_weight <= 0) continue;
+                const diff = Math.abs(portion.gram_weight - perUnitG);
+                if (diff <= tolerance && (!bestMatch || diff < bestMatch.diff)) {
+                  bestMatch = { id: portion.id, diff };
+                }
+              }
+              if (bestMatch) {
+                return {
+                  ingredient_food_id: item.ingredient_food_id,
+                  quantity: item.quantity,
+                  unit_type: 'portion' as UnitType,
+                  portion_id: bestMatch.id,
+                };
+              }
+              return {
+                ingredient_food_id: item.ingredient_food_id,
+                quantity: Number(item.resolved_grams.toFixed(2)),
+                unit_type: 'g' as UnitType,
+                portion_id: null,
+              };
+            }
+          }
+          return {
+            ingredient_food_id: item.ingredient_food_id,
+            quantity: item.quantity,
+            unit_type: item.unit_type,
+            portion_id: item.portion_id,
+          };
+        }),
       };
 
       let saved =

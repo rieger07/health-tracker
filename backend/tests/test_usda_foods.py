@@ -1144,3 +1144,135 @@ def test_fts5_explicit_and_on_plural_multiword_queries_and_aliases(
         res = client.get("/api/foods/search", params={"q": alias_key})
         assert res.status_code == 200, f"Alias failed for {alias_key!r}: {res.text}"
         assert isinstance(res.json(), list)
+
+
+def test_portion_ids_preserved_on_usda_reimport_and_food_update(
+    db_session: Session,
+    auth_client,
+    tmp_path: Path,
+) -> None:
+    # 1. USDA re-import preserves FoodPortion.id by label and gram-weight fallback
+    initial_payload = {
+        "FoundationFoods": [
+            {
+                "fdcId": 9950001,
+                "description": "Portion Preserve Eggs",
+                "foodCategory": {"description": "Eggs"},
+                "foodNutrients": [
+                    {"nutrient": {"id": 1008, "unitName": "kcal"}, "amount": 143.0},
+                ],
+                "foodPortions": [
+                    {"portionDescription": "1 large", "gramWeight": 50.0},
+                    {"portionDescription": "1 jumbo egg", "gramWeight": 63.0},
+                    {"portionDescription": "obsolete scoop", "gramWeight": 99.0},
+                ],
+            }
+        ]
+    }
+    json_path = tmp_path / "portions.json"
+    json_path.write_text(json.dumps(initial_payload), encoding="utf-8")
+    assert import_usda_json_file(db_session, json_path, source="usda_foundation") == 1
+
+    food = db_session.scalar(select(Food).where(Food.fdc_id == 9950001))
+    assert food is not None
+    orig_ids = {p.label: p.id for p in food.portions}
+    assert set(orig_ids) == {"1 large", "1 jumbo egg", "obsolete scoop"}
+
+    reimport_payload = {
+        "FoundationFoods": [
+            {
+                "fdcId": 9950001,
+                "description": "Portion Preserve Eggs",
+                "foodCategory": {"description": "Eggs"},
+                "foodNutrients": [
+                    {"nutrient": {"id": 1008, "unitName": "kcal"}, "amount": 145.0},
+                ],
+                "foodPortions": [
+                    # Matches "1 large" by normalized label (even with changed gram weight)
+                    {"portionDescription": "1 Large", "gramWeight": 51.0},
+                    # Matches "1 jumbo egg" by gram weight within 0.5g
+                    {"portionDescription": "1 jumbo", "gramWeight": 63.2},
+                    # Brand new portion
+                    {"portionDescription": "1 cup liquid", "gramWeight": 243.0},
+                ],
+            }
+        ]
+    }
+    json_path.write_text(json.dumps(reimport_payload), encoding="utf-8")
+    assert import_usda_json_file(db_session, json_path, source="usda_foundation") == 1
+
+    db_session.expire_all()
+    food_after = db_session.scalar(select(Food).where(Food.fdc_id == 9950001))
+    assert food_after is not None
+    new_portions = {p.label: p for p in food_after.portions}
+    assert set(new_portions) == {"1 Large", "1 jumbo", "1 cup liquid"}
+    assert "obsolete scoop" not in new_portions
+    assert new_portions["1 Large"].id == orig_ids["1 large"]
+    assert new_portions["1 Large"].gram_weight == 51.0
+    assert new_portions["1 Large"].is_default is True
+    assert new_portions["1 jumbo"].id == orig_ids["1 jumbo egg"]
+    assert new_portions["1 jumbo"].gram_weight == 63.2
+    assert new_portions["1 jumbo"].is_default is False
+    # SQLite may reuse the max deleted rowid when inserting; verify it didn't overwrite a preserved portion.
+    assert new_portions["1 cup liquid"].id not in {
+        orig_ids["1 large"],
+        orig_ids["1 jumbo egg"],
+    }
+
+    # 2. PUT /api/foods/{id} preserves default & package FoodPortion.id in place
+    client: TestClient = auth_client(email="portionkeep@example.com", display_name="Keeper")
+    create_res = client.post(
+        "/api/foods",
+        json={
+            "name": "Keeper Protein Oats",
+            "source": "custom",
+            "basis_unit": "serving",
+            "basis_amount": 1,
+            "serving_size_g": 40,
+            "serving_description": "1/2 cup",
+            "package_weight_g": 400,
+            "servings_per_package": 10,
+            "calories_kcal": 150,
+            "protein_g": 10,
+            "carbs_g": 24,
+            "fat_g": 3,
+        },
+    )
+    assert create_res.status_code == 201
+    created = create_res.json()
+    food_id = created["id"]
+    orig_default_id = next(p["id"] for p in created["portions"] if p["is_default"])
+    orig_pkg_id = next(
+        p["id"] for p in created["portions"] if "package" in p["label"].lower()
+    )
+
+    update_res = client.put(
+        f"/api/foods/{food_id}",
+        json={
+            "serving_size_g": 50,
+            "serving_description": "2/3 cup",
+            "package_weight_g": 500,
+            "servings_per_package": 10,
+        },
+    )
+    assert update_res.status_code == 200
+    updated_portions = update_res.json()["portions"]
+    updated_default = next(p for p in updated_portions if p["is_default"])
+    updated_pkg = next(
+        p for p in updated_portions if "package" in p["label"].lower()
+    )
+    assert updated_default["id"] == orig_default_id
+    assert updated_default["label"] == "2/3 cup"
+    assert updated_default["gram_weight"] == 50
+    assert updated_pkg["id"] == orig_pkg_id
+    assert updated_pkg["gram_weight"] == 500
+
+    # Clearing package_weight_g removes only package portion; default ID stays intact
+    clear_pkg_res = client.put(
+        f"/api/foods/{food_id}",
+        json={"package_weight_g": None},
+    )
+    assert clear_pkg_res.status_code == 200
+    remaining = clear_pkg_res.json()["portions"]
+    assert len(remaining) == 1
+    assert remaining[0]["id"] == orig_default_id

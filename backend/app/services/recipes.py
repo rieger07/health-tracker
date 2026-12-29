@@ -325,6 +325,63 @@ def _format_ingredient_unit_label(ing: RecipeIngredient) -> str:
     return f"{qty_str} portion"
 
 
+def _match_portion_by_grams(
+    portions: list[FoodPortion],
+    per_unit_g: float,
+) -> FoodPortion | None:
+    if per_unit_g <= 0:
+        return None
+    tolerance = max(0.5, 0.01 * per_unit_g)
+    best: FoodPortion | None = None
+    best_diff = float("inf")
+    for portion in portions:
+        if portion.gram_weight is None or portion.gram_weight <= 0:
+            continue
+        diff = abs(float(portion.gram_weight) - per_unit_g)
+        if diff <= tolerance and diff < best_diff:
+            best = portion
+            best_diff = diff
+    return best
+
+
+def _heal_orphaned_portion_ingredient(
+    ing_food: Food,
+    quantity: float,
+    resolved_grams: float | None,
+) -> tuple[str, float, int | None, FoodPortion | None]:
+    portions = list(ing_food.portions or [])
+    if resolved_grams is not None and resolved_grams > 0 and quantity > 0:
+        per_unit_g = float(resolved_grams) / float(quantity)
+        matched = _match_portion_by_grams(portions, per_unit_g)
+        if matched is not None:
+            return ("portion", quantity, matched.id, matched)
+        return ("g", round(float(resolved_grams), 2), None, None)
+
+    default_portion = next((p for p in portions if p.is_default), None)
+    if default_portion is not None:
+        return ("portion", quantity, default_portion.id, default_portion)
+    return ("portion", quantity, None, None)
+
+
+def _format_ingredient_unit_label_values(
+    quantity: float,
+    unit_type: str,
+    portion: FoodPortion | None,
+) -> str:
+    qty_str = format_quantity(quantity)
+    if unit_type in ("g", "oz", "lb"):
+        return f"{qty_str} {unit_type}"
+    if unit_type == "serving":
+        noun = "serving" if quantity == 1 else "servings"
+        return f"{qty_str} {noun}"
+    if unit_type == "package":
+        noun = "package" if quantity == 1 else "packages"
+        return f"{qty_str} {noun}"
+    if portion is not None:
+        return f"{qty_str} × {portion.label}"
+    return f"{qty_str} portion"
+
+
 def _load_recipe_full(db: Session, recipe_id: int) -> Recipe | None:
     return db.scalar(
         select(Recipe)
@@ -337,6 +394,9 @@ def _load_recipe_full(db: Session, recipe_id: int) -> Recipe | None:
             .selectinload(RecipeIngredient.ingredient_food)
             .selectinload(Food.nutrient_values)
             .selectinload(FoodNutrient.nutrient),
+            selectinload(Recipe.ingredients)
+            .selectinload(RecipeIngredient.ingredient_food)
+            .selectinload(Food.portions),
             selectinload(Recipe.ingredients).selectinload(RecipeIngredient.portion),
             selectinload(Recipe.tags),
         )
@@ -727,17 +787,29 @@ def serialize_recipe_detail(
     for ing in sorted(recipe.ingredients, key=lambda x: x.sort_order):
         ing_food = ing.ingredient_food
         factor = ing.basis_factor
+        eff_unit = ing.unit_type
+        eff_qty = ing.quantity
+        eff_portion_id = ing.portion_id
+        eff_portion = ing.portion
+        if eff_unit == "portion" and (eff_portion_id is None or eff_portion is None):
+            eff_unit, eff_qty, eff_portion_id, eff_portion = (
+                _heal_orphaned_portion_ingredient(
+                    ing_food, ing.quantity, ing.resolved_grams
+                )
+            )
         ingredient_outs.append(
             RecipeIngredientOut(
                 id=ing.id,
                 ingredient_food_id=ing.ingredient_food_id,
                 ingredient_name=ing_food.name,
                 ingredient_brand=ing_food.brand,
-                quantity=ing.quantity,
-                unit_type=ing.unit_type,
-                portion_id=ing.portion_id,
-                portion_label=ing.portion.label if ing.portion else None,
-                unit_label=_format_ingredient_unit_label(ing),
+                quantity=eff_qty,
+                unit_type=eff_unit,
+                portion_id=eff_portion_id,
+                portion_label=eff_portion.label if eff_portion else None,
+                unit_label=_format_ingredient_unit_label_values(
+                    eff_qty, eff_unit, eff_portion
+                ),
                 resolved_grams=ing.resolved_grams,
                 basis_factor=factor,
                 sort_order=ing.sort_order,
@@ -780,9 +852,18 @@ def _validate_and_build_ingredients(
     recipe: Recipe,
     items: list[RecipeIngredientIn],
     user: User,
+    *,
+    existing_ingredients: list[RecipeIngredient] | None = None,
 ) -> list[RecipeIngredient]:
     built: list[RecipeIngredient] = []
     shared_ids = set(get_shared_owner_ids(db, user.id))
+    orphaned_existing = [
+        old
+        for old in (existing_ingredients or [])
+        if old.unit_type == "portion" and (old.portion_id is None or old.portion is None)
+    ]
+    used_orphan_ids: set[int] = set()
+
     for idx, item in enumerate(items):
         ing_food = get_accessible_food(
             db,
@@ -791,23 +872,46 @@ def _validate_and_build_ingredients(
             reject_archived=True,
             shared_owner_ids=shared_ids,
         )
+        eff_unit = item.unit_type
+        eff_qty = item.quantity
+        eff_portion_id = item.portion_id
+
+        if eff_unit == "portion" and eff_portion_id is None and orphaned_existing:
+            matches = [
+                old
+                for old in orphaned_existing
+                if old.id not in used_orphan_ids
+                and old.ingredient_food_id == item.ingredient_food_id
+            ]
+            if matches:
+                exact_qty = next(
+                    (old for old in matches if abs(old.quantity - item.quantity) < 1e-6),
+                    matches[0],
+                )
+                used_orphan_ids.add(exact_qty.id)
+                eff_unit, eff_qty, eff_portion_id, _healed_portion = (
+                    _heal_orphaned_portion_ingredient(
+                        ing_food, item.quantity, exact_qty.resolved_grams
+                    )
+                )
+
         resolved_grams, basis_factor, _label = resolve_food_unit(
             db,
             ing_food,
-            item.quantity,
-            item.unit_type,
-            item.portion_id,
+            eff_qty,
+            eff_unit,
+            eff_portion_id,
         )
         portion = None
-        if item.unit_type == "portion" and item.portion_id is not None:
-            portion = db.get(FoodPortion, item.portion_id)
+        if eff_unit == "portion" and eff_portion_id is not None:
+            portion = db.get(FoodPortion, eff_portion_id)
 
         ing = RecipeIngredient(
             recipe_id=recipe.id,
             ingredient_food_id=ing_food.id,
-            quantity=item.quantity,
-            unit_type=item.unit_type,
-            portion_id=item.portion_id if item.unit_type == "portion" else None,
+            quantity=eff_qty,
+            unit_type=eff_unit,
+            portion_id=eff_portion_id if eff_unit == "portion" else None,
             resolved_grams=resolved_grams,
             basis_factor=basis_factor,
             sort_order=idx,
@@ -992,7 +1096,13 @@ def update_recipe(
     # Validate ingredients & check cycles before mutating.
     ingredient_food_ids = [item.ingredient_food_id for item in payload.ingredients]
     _check_no_cycle(db, recipe.food_id, ingredient_food_ids)
-    built_ingredients = _validate_and_build_ingredients(db, recipe, payload.ingredients, user)
+    built_ingredients = _validate_and_build_ingredients(
+        db,
+        recipe,
+        payload.ingredients,
+        user,
+        existing_ingredients=list(recipe.ingredients),
+    )
 
     # Apply metadata changes.
     recipe.food.name = name
