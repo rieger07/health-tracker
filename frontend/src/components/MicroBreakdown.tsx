@@ -58,6 +58,30 @@ export function MicroBreakdown({
     return Math.max(...micronutrients.map((m) => m.entry_count));
   }, [micronutrients]);
 
+  const omegaBalance = useMemo(() => {
+    const byKey = new Map<string, number>();
+    for (const item of micronutrients) {
+      byKey.set(item.key, item.total_amount);
+    }
+    const hasAny =
+      byKey.has('omega_3_ala') ||
+      byKey.has('omega_3_epa') ||
+      byKey.has('omega_3_dha') ||
+      byKey.has('omega_6');
+    if (!hasAny) return null;
+
+    const ala = byKey.get('omega_3_ala') ?? 0;
+    const epa = byKey.get('omega_3_epa') ?? 0;
+    const dha = byKey.get('omega_3_dha') ?? 0;
+    const epaDha = epa + dha;
+    const totalOmega3 = ala + epaDha;
+    const omega6 = byKey.get('omega_6') ?? 0;
+    const ratio = totalOmega3 > 0 && omega6 > 0 ? omega6 / totalOmega3 : null;
+    const epaDhaMet = epaDha >= 0.25;
+
+    return { epaDha, totalOmega3, ratio, epaDhaMet };
+  }, [micronutrients]);
+
   return (
     <section className="rounded-lg border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-900">
       <button
@@ -120,6 +144,82 @@ export function MicroBreakdown({
                   <h3 className="text-xs font-semibold uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
                     {group.label}
                   </h3>
+                  {group.category === 'lipid' && omegaBalance && (
+                    <div className="space-y-2 rounded-md border border-zinc-200 bg-zinc-50/70 p-3 dark:border-zinc-800 dark:bg-zinc-950/60">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">
+                          Omega Balance
+                        </span>
+                        {omegaBalance.ratio !== null && (
+                          <span
+                            className={[
+                              'rounded border px-1.5 py-0.5 text-[10px] font-medium',
+                              omegaBalance.ratio <= 4
+                                ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-800/70 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                : omegaBalance.ratio <= 10
+                                  ? 'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/50 dark:text-amber-300'
+                                  : 'border-red-200 bg-red-50 text-red-700 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300',
+                            ].join(' ')}
+                          >
+                            {omegaBalance.ratio <= 4
+                              ? '≤ 4:1 Optimal'
+                              : omegaBalance.ratio <= 10
+                                ? '4–10:1 Moderate'
+                                : '> 10:1 High'}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-2 text-xs sm:grid-cols-3">
+                        <div className="rounded border border-zinc-200 bg-white px-2.5 py-1.5 dark:border-zinc-800 dark:bg-zinc-900">
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                              EPA + DHA
+                            </span>
+                            {omegaBalance.epaDhaMet && (
+                              <span className="rounded border border-emerald-200 bg-emerald-50 px-1 py-px text-[9px] font-medium text-emerald-700 dark:border-emerald-800/70 dark:bg-emerald-950/60 dark:text-emerald-300">
+                                Target Met
+                              </span>
+                            )}
+                          </div>
+                          <p className="tabular-nums font-semibold text-zinc-900 dark:text-zinc-100">
+                            {formatAmount(omegaBalance.epaDha)} g{' '}
+                            <span className="text-[10px] font-normal text-zinc-400 dark:text-zinc-500">
+                              / 0.25–0.5 g
+                            </span>
+                          </p>
+                        </div>
+
+                        <div className="rounded border border-zinc-200 bg-white px-2.5 py-1.5 dark:border-zinc-800 dark:bg-zinc-900">
+                          <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                            Total Omega-3
+                          </span>
+                          <p className="tabular-nums font-semibold text-zinc-900 dark:text-zinc-100">
+                            {formatAmount(omegaBalance.totalOmega3)} g{' '}
+                            <span className="text-[10px] font-normal text-zinc-400 dark:text-zinc-500">
+                              ALA + EPA + DHA
+                            </span>
+                          </p>
+                        </div>
+
+                        {omegaBalance.ratio !== null && (
+                          <div className="rounded border border-zinc-200 bg-white px-2.5 py-1.5 dark:border-zinc-800 dark:bg-zinc-900">
+                            <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                              ω-6 : ω-3 Ratio
+                            </span>
+                            <p className="tabular-nums font-semibold text-zinc-900 dark:text-zinc-100">
+                              {omegaBalance.ratio.toFixed(1)} : 1
+                            </p>
+                          </div>
+                        )}
+                      </div>
+
+                      <p className="text-[11px] leading-snug text-zinc-500 dark:text-zinc-400">
+                        EPA+DHA are active marine omega-3s (0.25–0.5 g/day); ALA converts
+                        inefficiently, and ≤ 4:1 is a favorable ω-6 : ω-3 ratio.
+                      </p>
+                    </div>
+                  )}
                   <div className="grid grid-cols-1 gap-x-6 gap-y-3 sm:grid-cols-2">
                     {group.items.map((item) => {
                       const pct = item.percent_dv;
@@ -154,6 +254,11 @@ export function MicroBreakdown({
                               {pct !== null && (
                                 <span className="ml-1.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
                                   {Math.round(pct)}% DV
+                                </span>
+                              )}
+                              {item.key === 'omega_3_ala' && omegaBalance?.epaDhaMet && (
+                                <span className="ml-1.5 rounded border border-emerald-200 bg-emerald-50 px-1 py-px text-[10px] font-medium text-emerald-700 dark:border-emerald-800/70 dark:bg-emerald-950/60 dark:text-emerald-300">
+                                  EPA+DHA met
                                 </span>
                               )}
                             </div>

@@ -493,6 +493,7 @@ export function DiaryPage() {
   const [pinningFoodId, setPinningFoodId] = useState<number | null>(null);
   const [editingEntry, setEditingEntry] = useState<FoodLogEntry | null>(null);
   const [copyModalOpen, setCopyModalOpen] = useState(false);
+  const [copyingSlot, setCopyingSlot] = useState<MealSlot | null>(null);
   const [balanceOpen, setBalanceOpen] = useState(false);
   const [pendingDeleteId, setPendingDeleteId] = useState<number | null>(null);
   const [statusNotice, setStatusNotice] = useState<{ kind: 'success' | 'error'; text: string } | null>(
@@ -731,6 +732,38 @@ export function DiaryPage() {
     } else {
       const noun = result.copied_count === 1 ? 'entry' : 'entries';
       setStatusNotice({ kind: 'success', text: `Copied ${result.copied_count} ${noun}.` });
+    }
+  };
+
+  const handleCopySlotYesterday = async (slot: MealSlot, label: string) => {
+    if (copyingSlot !== null) return;
+    setCopyingSlot(slot);
+    try {
+      const result = await copyDiaryDay({
+        source_date: shiftIsoDate(date, -1),
+        target_date: date,
+        meal_slots: [slot],
+      });
+      await invalidateDiaryAndSummary();
+      if (result.copied_count === 0) {
+        setStatusNotice({
+          kind: 'error',
+          text: `No ${label} entries found on yesterday to copy.`,
+        });
+      } else {
+        const noun = result.copied_count === 1 ? 'entry' : 'entries';
+        setStatusNotice({
+          kind: 'success',
+          text: `Copied ${result.copied_count} ${noun} to ${label}.`,
+        });
+      }
+    } catch (err) {
+      setStatusNotice({
+        kind: 'error',
+        text: getErrorMessage(err, `Failed to copy ${label.toLowerCase()} from yesterday.`),
+      });
+    } finally {
+      setCopyingSlot(null);
     }
   };
 
@@ -984,17 +1017,35 @@ export function DiaryPage() {
                       </div>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setPickerMode('log');
-                        setPickerSlot(slot);
-                      }}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-md border border-emerald-600/30 bg-emerald-50 px-2.5 py-1.5 text-xs font-medium text-emerald-800 transition-colors hover:bg-emerald-100 dark:border-emerald-500/30 dark:bg-emerald-950/60 dark:text-emerald-300 dark:hover:bg-emerald-950"
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                      <span>Add Food</span>
-                    </button>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={copyingSlot !== null}
+                        onClick={() => void handleCopySlotYesterday(slot, label)}
+                        title={`Copy ${label} from yesterday`}
+                        aria-label={`Copy ${label} from yesterday`}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 transition-colors hover:bg-zinc-100 hover:text-zinc-900 disabled:cursor-not-allowed disabled:opacity-60 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-300 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+                      >
+                        {copyingSlot === slot ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Copy className="h-3.5 w-3.5" />
+                        )}
+                        <span className="hidden sm:inline">Copy Yesterday</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPickerMode('log');
+                          setPickerSlot(slot);
+                        }}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-emerald-600/30 bg-emerald-50 px-2.5 py-1.5 text-xs font-medium text-emerald-800 transition-colors hover:bg-emerald-100 dark:border-emerald-500/30 dark:bg-emerald-950/60 dark:text-emerald-300 dark:hover:bg-emerald-950"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        <span>Add Food</span>
+                      </button>
+                    </div>
                   </div>
 
                   {/* Meal Entries */}

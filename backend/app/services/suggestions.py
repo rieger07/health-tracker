@@ -236,6 +236,12 @@ def _compute_remaining_and_context(
         sodium_mg=round(goals.sodium_mg - totals.sodium_mg, 2),
     )
 
+    epa_dha_g = sum(
+        float(m.total_amount)
+        for m in diary.micronutrients
+        if m.key in ("omega_3_epa", "omega_3_dha")
+    )
+
     low_micros = [
         LowMicronutrient(
             key=m.key,
@@ -249,6 +255,7 @@ def _compute_remaining_and_context(
         if m.fda_daily_value is not None
         and m.percent_dv is not None
         and m.percent_dv < 50.0
+        and not (m.key == "omega_3_ala" and epa_dha_g >= 0.25)
     ]
     low_micros.sort(key=lambda m: m.percent_dv)
     low_micros = low_micros[:5]

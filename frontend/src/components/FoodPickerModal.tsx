@@ -1,5 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { ChangeEvent, KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react';
+import type {
+  ChangeEvent,
+  FormEvent,
+  KeyboardEvent as ReactKeyboardEvent,
+  ReactNode,
+} from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -14,7 +19,14 @@ import {
   Search,
   X,
 } from 'lucide-react';
-import { ApiError, extractLabelImage, fetchFood, fetchGoals, searchFoods } from '../api/client';
+import {
+  ApiError,
+  extractLabelImage,
+  fetchFood,
+  fetchGoals,
+  lookupBarcode,
+  searchFoods,
+} from '../api/client';
 import type {
   FoodDetail,
   FoodSummary,
@@ -23,6 +35,7 @@ import type {
   UserGoals,
 } from '../api/types';
 import { useAuth } from '../context/AuthContext';
+import { decodeBarcodeFromImageFile } from '../utils/barcodeImage';
 import { resizeImageForUpload } from '../utils/imageResize';
 import {
   computeNetCarbs,
@@ -32,6 +45,7 @@ import {
   sourceBadgeMeta,
   unitOptionsForFood,
 } from '../utils/units';
+import { BarcodeCamera } from './BarcodeCamera';
 import { CustomFoodModal } from './CustomFoodModal';
 import { FoodThumbnail } from './FoodThumbnail';
 import { FractionInput } from './FractionInput';
@@ -178,6 +192,7 @@ export function FoodPickerModal({
   const geminiEnabled = config?.gemini_enabled === true;
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const labelUploadInputRef = useRef<HTMLInputElement | null>(null);
+  const barcodeUploadInputRef = useRef<HTMLInputElement | null>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   const [query, setQuery] = useState('');
@@ -197,6 +212,14 @@ export function FoodPickerModal({
   const [labelDraft, setLabelDraft] = useState<LabelExtractionDraft | null>(null);
   const [labelReviewKey, setLabelReviewKey] = useState(0);
   const [labelCameraOpen, setLabelCameraOpen] = useState(false);
+
+  const [barcodeMode, setBarcodeMode] = useState(false);
+  const [barcodeInput, setBarcodeInput] = useState('');
+  const [lookingUpBarcode, setLookingUpBarcode] = useState(false);
+  const [decodingBarcodeImage, setDecodingBarcodeImage] = useState(false);
+  const [barcodeError, setBarcodeError] = useState<string | null>(null);
+  const [notFoundBarcode, setNotFoundBarcode] = useState<string | null>(null);
+  const [pendingLabelBarcode, setPendingLabelBarcode] = useState<string | null>(null);
 
   const debouncedQuery = searchState.q;
   const sourceGroup = searchState.sourceGroup;
@@ -233,6 +256,13 @@ export function FoodPickerModal({
     setLabelError(null);
     setLabelDraft(null);
     setLabelCameraOpen(false);
+    setBarcodeMode(false);
+    setBarcodeInput('');
+    setLookingUpBarcode(false);
+    setDecodingBarcodeImage(false);
+    setBarcodeError(null);
+    setNotFoundBarcode(null);
+    setPendingLabelBarcode(null);
 
     const timer = window.setTimeout(() => {
       searchInputRef.current?.focus();
@@ -247,6 +277,13 @@ export function FoodPickerModal({
         if (labelDraft !== null) {
           setLabelDraft(null);
           setLabelError(null);
+          setPendingLabelBarcode(null);
+          return;
+        }
+        if (barcodeMode) {
+          setBarcodeMode(false);
+          setBarcodeError(null);
+          setNotFoundBarcode(null);
           return;
         }
         onClose();
@@ -254,7 +291,7 @@ export function FoodPickerModal({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isOpen, customModalOpen, labelCameraOpen, labelDraft, onClose]);
+  }, [isOpen, customModalOpen, labelCameraOpen, labelDraft, barcodeMode, onClose]);
 
   const searchQuery = useQuery<FoodSummary[]>({
     queryKey: ['food-search', searchState.q, searchState.sourceGroup ?? 'all', searchState.offset],
@@ -265,7 +302,7 @@ export function FoodPickerModal({
         limit: PAGE_SIZE,
         offset: searchState.offset,
       }),
-    enabled: isOpen && selectedFoodId === null && labelDraft === null,
+    enabled: isOpen && selectedFoodId === null && labelDraft === null && !barcodeMode,
     staleTime: 15_000,
   });
 
@@ -418,6 +455,16 @@ export function FoodPickerModal({
     if (labelDraft !== null && selectedFoodId === null) {
       setLabelDraft(null);
       setLabelError(null);
+      setPendingLabelBarcode(null);
+      window.setTimeout(() => {
+        searchInputRef.current?.focus();
+      }, 20);
+      return;
+    }
+    if (barcodeMode && selectedFoodId === null) {
+      setBarcodeMode(false);
+      setBarcodeError(null);
+      setNotFoundBarcode(null);
       window.setTimeout(() => {
         searchInputRef.current?.focus();
       }, 20);
@@ -431,14 +478,96 @@ export function FoodPickerModal({
     }, 20);
   };
 
+  const openBarcodeMode = () => {
+    setBarcodeError(null);
+    setNotFoundBarcode(null);
+    setBarcodeInput('');
+    setBarcodeMode(true);
+  };
+
+  const performBarcodeLookup = async (rawCode: string) => {
+    const code = rawCode.trim();
+    if (!code || lookingUpBarcode) return;
+
+    setLookingUpBarcode(true);
+    setBarcodeError(null);
+    setNotFoundBarcode(null);
+    setBarcodeInput(code);
+    try {
+      const result = await lookupBarcode(code);
+      if (result.found && result.food) {
+        const foundFood = result.food;
+        setBarcodeMode(false);
+        setNotFoundBarcode(null);
+        setBarcodeError(null);
+        setPendingLabelBarcode(null);
+        queryClient.setQueryData(['food-detail', foundFood.id], foundFood);
+        void queryClient.invalidateQueries({ queryKey: ['food-search'] });
+        setSelectedFoodId(foundFood.id);
+        setSelectedFoodDetail(foundFood);
+        setQuantity(1);
+        setUnitKey('');
+        setSubmitError(null);
+      } else {
+        setNotFoundBarcode(result.barcode || code);
+      }
+    } catch (err) {
+      if (err instanceof ApiError) {
+        setBarcodeError(err.detail);
+      } else if (err instanceof Error) {
+        setBarcodeError(err.message);
+      } else {
+        setBarcodeError('Barcode lookup failed. Please try again.');
+      }
+    } finally {
+      setLookingUpBarcode(false);
+    }
+  };
+
+  const handleBarcodeFormSubmit = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    void performBarcodeLookup(barcodeInput);
+  };
+
+  const handleBarcodeImageChange = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setDecodingBarcodeImage(true);
+    setBarcodeError(null);
+    setNotFoundBarcode(null);
+    try {
+      const decoded = await decodeBarcodeFromImageFile(file);
+      if (!decoded) {
+        setBarcodeError('No barcode detected in that image. Try a clearer photo or enter it manually.');
+        return;
+      }
+      await performBarcodeLookup(decoded);
+    } catch (err) {
+      if (err instanceof Error) {
+        setBarcodeError(err.message);
+      } else {
+        setBarcodeError('Could not decode barcode from image.');
+      }
+    } finally {
+      setDecodingBarcodeImage(false);
+    }
+  };
+
   const extractLabelFromBlob = async (blob: Blob) => {
+    const barcode = pendingLabelBarcode ?? undefined;
     setExtractingLabel(true);
     setLabelError(null);
     try {
-      const draft = await extractLabelImage(blob, 'label.jpg');
-      setLabelDraft(
-        !draft.name && debouncedQuery ? { ...draft, name: debouncedQuery } : draft,
-      );
+      const draft = await extractLabelImage(blob, 'label.jpg', barcode);
+      const patchedDraft: LabelExtractionDraft = {
+        ...draft,
+        name: draft.name || (debouncedQuery ? debouncedQuery : null),
+        barcode: draft.barcode ?? barcode ?? null,
+      };
+      setLabelDraft(patchedDraft);
+      setPendingLabelBarcode(null);
       setLabelReviewKey((prev) => prev + 1);
     } catch (err) {
       if (err instanceof ApiError) {
@@ -537,7 +666,7 @@ export function FoodPickerModal({
           {/* Header */}
           <div className="flex items-center justify-between gap-2 border-b border-zinc-200 px-4 py-3.5 dark:border-zinc-800">
             <div className="flex min-w-0 items-center gap-2">
-              {(selectedFoodId !== null || labelDraft !== null) && (
+              {(selectedFoodId !== null || labelDraft !== null || barcodeMode) && (
                 <button
                   type="button"
                   onClick={handleBackToSearch}
@@ -555,7 +684,9 @@ export function FoodPickerModal({
                   ? activeFood.name
                   : labelDraft !== null
                     ? 'Review Scanned Label'
-                    : title}
+                    : barcodeMode
+                      ? 'Scan Barcode'
+                      : title}
               </h2>
             </div>
 
@@ -568,6 +699,14 @@ export function FoodPickerModal({
               <X className="h-5 w-5" />
             </button>
           </div>
+
+          <input
+            ref={barcodeUploadInputRef}
+            type="file"
+            accept="image/*"
+            className="hidden"
+            onChange={(e) => void handleBarcodeImageChange(e)}
+          />
 
           {geminiEnabled && (
             <input
@@ -589,8 +728,123 @@ export function FoodPickerModal({
                 onCancel={() => {
                   setLabelDraft(null);
                   setLabelError(null);
+                  setPendingLabelBarcode(null);
                 }}
               />
+            </div>
+          ) : selectedFoodId === null && barcodeMode ? (
+            /* Inline Barcode Scan View */
+            <div className="flex-1 space-y-4 overflow-y-auto p-4">
+              <BarcodeCamera
+                active={barcodeMode && !lookingUpBarcode}
+                onDetected={(code) => void performBarcodeLookup(code)}
+              />
+
+              <form onSubmit={handleBarcodeFormSubmit} className="flex flex-col gap-2 sm:flex-row">
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={barcodeInput}
+                  onChange={(e) => setBarcodeInput(e.target.value)}
+                  placeholder="Enter UPC / EAN barcode…"
+                  aria-label="Barcode number"
+                  className="tabular-nums flex-1 rounded-md border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 placeholder:text-zinc-400 focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/20 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100 dark:placeholder:text-zinc-600 dark:focus:border-emerald-500"
+                />
+                <div className="flex items-center gap-2">
+                  <button
+                    type="submit"
+                    disabled={lookingUpBarcode || !barcodeInput.trim()}
+                    className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-md bg-emerald-600 px-3.5 py-2 text-sm font-medium text-white transition-colors hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-60 sm:flex-none"
+                  >
+                    {lookingUpBarcode && <Loader2 className="h-4 w-4 animate-spin" />}
+                    <span>Look Up</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={decodingBarcodeImage || lookingUpBarcode}
+                    onClick={() => barcodeUploadInputRef.current?.click()}
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-zinc-300 bg-white px-3 py-2 text-sm font-medium text-zinc-700 transition-colors hover:bg-zinc-50 disabled:cursor-not-allowed disabled:opacity-60 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                  >
+                    {decodingBarcodeImage ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <ImageUp className="h-4 w-4" />
+                    )}
+                    <span>Upload Barcode Photo</span>
+                  </button>
+                </div>
+              </form>
+
+              {lookingUpBarcode && (
+                <div className="flex items-center gap-2 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-800 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                  <span>Looking up barcode {barcodeInput}…</span>
+                </div>
+              )}
+
+              {barcodeError && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2 rounded-md border border-red-200 bg-red-50 px-3 py-2.5 text-xs text-red-800 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300"
+                >
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span>{barcodeError}</span>
+                </div>
+              )}
+
+              {notFoundBarcode && (
+                <div className="space-y-3 rounded-lg border border-amber-200 bg-amber-50/70 p-3.5 dark:border-amber-900/60 dark:bg-amber-950/30">
+                  <p className="text-sm font-medium text-amber-900 dark:text-amber-200">
+                    No food found for barcode{' '}
+                    <span className="tabular-nums font-semibold">{notFoundBarcode}</span>
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {geminiEnabled && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPendingLabelBarcode(notFoundBarcode);
+                            setBarcodeMode(false);
+                            setNotFoundBarcode(null);
+                            setLabelCameraOpen(true);
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-emerald-700"
+                        >
+                          <Camera className="h-3.5 w-3.5" />
+                          <span>Scan Nutrition Label</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPendingLabelBarcode(notFoundBarcode);
+                            setBarcodeMode(false);
+                            setNotFoundBarcode(null);
+                            labelUploadInputRef.current?.click();
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-md border border-zinc-300 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 transition-colors hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                        >
+                          <ImageUp className="h-3.5 w-3.5" />
+                          <span>Upload Label Image</span>
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPendingLabelBarcode(notFoundBarcode);
+                        setBarcodeMode(false);
+                        setNotFoundBarcode(null);
+                        setCustomModalOpen(true);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-emerald-600/30 bg-emerald-50 px-3 py-1.5 text-xs font-medium text-emerald-800 transition-colors hover:bg-emerald-100 dark:border-emerald-500/30 dark:bg-emerald-950/60 dark:text-emerald-300 dark:hover:bg-emerald-950"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      <span>Create Custom Food</span>
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           ) : selectedFoodId === null ? (
             <>
@@ -651,7 +905,15 @@ export function FoodPickerModal({
                     )}
                   </span>
                   <div className="flex flex-wrap items-center gap-1.5">
-                    {geminiEnabled ? (
+                    <button
+                      type="button"
+                      onClick={openBarcodeMode}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-md border border-zinc-300 bg-white px-2.5 py-1 text-xs font-medium text-zinc-700 transition-colors hover:bg-zinc-50 hover:text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-300 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+                    >
+                      <ScanBarcode className="h-3.5 w-3.5" />
+                      <span>Scan Barcode</span>
+                    </button>
+                    {geminiEnabled && (
                       <>
                         <button
                           type="button"
@@ -677,18 +939,6 @@ export function FoodPickerModal({
                           <ImageUp className="h-3.5 w-3.5" />
                         </button>
                       </>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onClose();
-                          navigate('/scan');
-                        }}
-                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-zinc-300 bg-white px-2.5 py-1 text-xs font-medium text-zinc-700 transition-colors hover:bg-zinc-50 hover:text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-300 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
-                      >
-                        <ScanBarcode className="h-3.5 w-3.5" />
-                        <span>Scan Barcode</span>
-                      </button>
                     )}
                     <button
                       type="button"
@@ -739,35 +989,41 @@ export function FoodPickerModal({
                           ? `No foods found in ${activeSourceLabel}.`
                           : 'No recent foods yet. Search above or create a custom food.'}
                     </p>
-                    {(debouncedQuery || geminiEnabled) && (
-                      <div className="flex flex-wrap items-center justify-center gap-2">
-                        {geminiEnabled && (
-                          <button
-                            type="button"
-                            disabled={extractingLabel}
-                            onClick={() => setLabelCameraOpen(true)}
-                            className="inline-flex items-center gap-1.5 rounded-md border border-emerald-600/30 bg-emerald-50 px-3.5 py-2 text-sm font-medium text-emerald-800 transition-colors hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-60 dark:border-emerald-500/30 dark:bg-emerald-950/60 dark:text-emerald-300 dark:hover:bg-emerald-950"
-                          >
-                            {extractingLabel ? (
-                              <Loader2 className="h-4 w-4 animate-spin" />
-                            ) : (
-                              <Camera className="h-4 w-4" />
-                            )}
-                            <span>{extractingLabel ? 'Scanning…' : 'Scan Label'}</span>
-                          </button>
-                        )}
-                        {debouncedQuery && (
-                          <button
-                            type="button"
-                            onClick={() => setCustomModalOpen(true)}
-                            className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3.5 py-2 text-sm font-medium text-white transition-colors hover:bg-emerald-700"
-                          >
-                            <Plus className="h-4 w-4" />
-                            <span>Create &quot;{debouncedQuery}&quot; as Custom Food</span>
-                          </button>
-                        )}
-                      </div>
-                    )}
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      <button
+                        type="button"
+                        onClick={openBarcodeMode}
+                        className="inline-flex items-center gap-1.5 rounded-md border border-zinc-300 bg-white px-3.5 py-2 text-sm font-medium text-zinc-700 transition-colors hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                      >
+                        <ScanBarcode className="h-4 w-4" />
+                        <span>Scan Barcode</span>
+                      </button>
+                      {geminiEnabled && (
+                        <button
+                          type="button"
+                          disabled={extractingLabel}
+                          onClick={() => setLabelCameraOpen(true)}
+                          className="inline-flex items-center gap-1.5 rounded-md border border-emerald-600/30 bg-emerald-50 px-3.5 py-2 text-sm font-medium text-emerald-800 transition-colors hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-60 dark:border-emerald-500/30 dark:bg-emerald-950/60 dark:text-emerald-300 dark:hover:bg-emerald-950"
+                        >
+                          {extractingLabel ? (
+                            <Loader2 className="h-4 w-4 animate-spin" />
+                          ) : (
+                            <Camera className="h-4 w-4" />
+                          )}
+                          <span>{extractingLabel ? 'Scanning…' : 'Scan Label'}</span>
+                        </button>
+                      )}
+                      {debouncedQuery && (
+                        <button
+                          type="button"
+                          onClick={() => setCustomModalOpen(true)}
+                          className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3.5 py-2 text-sm font-medium text-white transition-colors hover:bg-emerald-700"
+                        >
+                          <Plus className="h-4 w-4" />
+                          <span>Create &quot;{debouncedQuery}&quot; as Custom Food</span>
+                        </button>
+                      )}
+                    </div>
                   </div>
                 ) : (
                   <>
@@ -1091,9 +1347,13 @@ export function FoodPickerModal({
 
       <CustomFoodModal
         isOpen={customModalOpen}
-        onClose={() => setCustomModalOpen(false)}
+        onClose={() => {
+          setCustomModalOpen(false);
+          setPendingLabelBarcode(null);
+        }}
         onCreated={handleCustomFoodCreated}
         initialName={debouncedQuery}
+        initialBarcode={pendingLabelBarcode ?? ''}
       />
 
       <LabelCameraModal

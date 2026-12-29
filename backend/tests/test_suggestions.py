@@ -740,3 +740,99 @@ def test_ai_suggestions_auto_matches_shrimp_broccoli_lemon_and_protects_private_
             },
         )
         assert log_resp.status_code == 201, log_resp.text
+
+
+def test_omega_3_ala_suppressed_when_epa_dha_meets_250mg(
+    auth_client, db_session: Session
+) -> None:
+    client = auth_client()
+
+    ala = Nutrient(
+        key="omega_3_ala",
+        name="Omega-3 (ALA)",
+        unit="g",
+        category="lipid",
+        usda_nutrient_id=1404,
+        fda_daily_value=1.6,
+    )
+    epa = Nutrient(
+        key="omega_3_epa",
+        name="Omega-3 (EPA)",
+        unit="g",
+        category="lipid",
+        usda_nutrient_id=1278,
+        fda_daily_value=None,
+    )
+    dha = Nutrient(
+        key="omega_3_dha",
+        name="Omega-3 (DHA)",
+        unit="g",
+        category="lipid",
+        usda_nutrient_id=1272,
+        fda_daily_value=None,
+    )
+    db_session.add_all([ala, epa, dha])
+    db_session.commit()
+
+    # Case 1: ALA is low (0.2g = 12.5% DV) AND EPA + DHA = 0.25g (150mg + 100mg) -> ALA suppressed
+    fish_sufficient = _add_food(
+        db_session,
+        name="Salmon Fillet",
+        basis_unit="serving",
+        basis_amount=1.0,
+        calories_kcal=250.0,
+        protein_g=25.0,
+        carbs_g=0.0,
+        fat_g=14.0,
+        nutrients={ala: 0.2, epa: 0.15, dha: 0.10},
+    )
+    # Case 2: ALA is low (0.2g = 12.5% DV) AND EPA + DHA = 0.15g (< 0.25g) -> ALA flagged low
+    fish_low = _add_food(
+        db_session,
+        name="Tilapia Fillet",
+        basis_unit="serving",
+        basis_amount=1.0,
+        calories_kcal=130.0,
+        protein_g=26.0,
+        carbs_g=0.0,
+        fat_g=3.0,
+        nutrients={ala: 0.2, epa: 0.05, dha: 0.10},
+    )
+
+    today = date.today().isoformat()
+    yesterday = date.fromordinal(date.today().toordinal() - 1).isoformat()
+
+    assert (
+        client.post(
+            "/api/logs",
+            json={
+                "log_date": today,
+                "meal_slot": "dinner",
+                "food_id": fish_sufficient.id,
+                "quantity": 1,
+                "unit_type": "serving",
+            },
+        ).status_code
+        == 201
+    )
+    assert (
+        client.post(
+            "/api/logs",
+            json={
+                "log_date": yesterday,
+                "meal_slot": "dinner",
+                "food_id": fish_low.id,
+                "quantity": 1,
+                "unit_type": "serving",
+            },
+        ).status_code
+        == 201
+    )
+
+    sug_sufficient = client.get(f"/api/logs/suggestions?date={today}").json()
+    low_keys_sufficient = [m["key"] for m in sug_sufficient["low_micronutrients"]]
+    assert "omega_3_ala" not in low_keys_sufficient
+
+    sug_low = client.get(f"/api/logs/suggestions?date={yesterday}").json()
+    low_keys_low = [m["key"] for m in sug_low["low_micronutrients"]]
+    assert "omega_3_ala" in low_keys_low
