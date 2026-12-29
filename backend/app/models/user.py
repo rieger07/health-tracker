@@ -183,3 +183,45 @@ class UserBodyProfile(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
     )
+
+
+class UserGoalPlan(Base):
+    __tablename__ = "user_goal_plan"
+    __table_args__ = (
+        CheckConstraint(
+            "goal_type IN ('lose', 'maintain', 'gain')",
+            name="ck_user_goal_plan_goal_type",
+        ),
+        CheckConstraint(
+            "pace_kg_per_month >= 0",
+            name="ck_user_goal_plan_pace_nonneg",
+        ),
+        CheckConstraint(
+            "macro_preset IN ('balanced', 'high_protein', 'low_carb', 'custom')",
+            name="ck_user_goal_plan_macro_preset",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("users.id", ondelete="CASCADE"),
+        unique=True,
+        nullable=False,
+        index=True,
+    )
+    goal_type: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="maintain"
+    )
+    pace_kg_per_month: Mapped[float] = mapped_column(
+        Float, nullable=False, default=0.0
+    )
+    macro_preset: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="balanced"
+    )
+    auto_sync_goals: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
+    )

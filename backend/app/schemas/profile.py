@@ -7,6 +7,8 @@ from pydantic import BaseModel, Field
 
 SexOption = Literal["male", "female", "unspecified"]
 ActivityLevel = Literal["sedentary", "light", "moderate", "active", "very_active"]
+GoalType = Literal["lose", "maintain", "gain"]
+MacroPreset = Literal["balanced", "high_protein", "low_carb", "custom"]
 
 DEFAULT_VISIBLE_METRICS: dict[str, bool] = {
     "bmi": True,
@@ -36,6 +38,10 @@ class BodyProfileUpdate(BaseModel):
     neck_cm: float | None = Field(default=None, ge=15, le=100)
     hip_cm: float | None = Field(default=None, ge=40, le=300)
     visible_metrics: dict[str, bool] | None = None
+    goal_type: GoalType | None = None
+    pace_kg_per_month: float | None = Field(default=None, ge=0, le=10)
+    macro_preset: MacroPreset | None = None
+    auto_sync_goals: bool | None = None
 
 
 class ComputedBodyMetrics(BaseModel):
@@ -56,6 +62,31 @@ class ComputedBodyMetrics(BaseModel):
     protein_goal_g_per_lb: float | None = None
 
 
+class RecommendedGoalTargets(BaseModel):
+    available: bool
+    missing_inputs: list[str]
+    tdee_kcal: float | None = None
+    daily_calorie_delta: float | None = None
+    calories_kcal: float | None = None
+    protein_g: float | None = None
+    carbs_g: float | None = None
+    fat_g: float | None = None
+    fiber_g: float | None = None
+    calorie_floor_applied: bool = False
+    warning: str | None = None
+    estimated_months_to_goal: float | None = None
+    estimated_goal_date: date | None = None
+
+
+class GoalPlanOut(BaseModel):
+    goal_type: GoalType
+    pace_kg_per_month: float
+    pace_lb_per_month: float
+    macro_preset: MacroPreset
+    auto_sync_goals: bool
+    recommended: RecommendedGoalTargets
+
+
 class BodyProfileOut(BaseModel):
     height_cm: float | None
     birth_year: int | None
@@ -68,3 +99,4 @@ class BodyProfileOut(BaseModel):
     visible_metrics: dict[str, bool]
     updated_at: datetime
     computed: ComputedBodyMetrics
+    goal_plan: GoalPlanOut

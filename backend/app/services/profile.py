@@ -2,21 +2,31 @@ from __future__ import annotations
 
 import json
 import math
-from datetime import date
+from datetime import date, timedelta
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models.log import WeightLog
-from app.models.user import UserBodyProfile, UserGoal, utcnow
+from app.models.user import UserBodyProfile, UserGoal, UserGoalPlan, utcnow
 from app.schemas.profile import (
     DEFAULT_VISIBLE_METRICS,
     BodyProfileOut,
     BodyProfileUpdate,
     ComputedBodyMetrics,
+    GoalPlanOut,
+    RecommendedGoalTargets,
 )
 
 KG_TO_LB = 2.2046226218
+KCAL_PER_LB = 3500.0
+KCAL_PER_KG = KCAL_PER_LB * KG_TO_LB
+DAYS_PER_MONTH = 30.0
+MIN_CALORIES_BY_SEX: dict[str, float] = {
+    "female": 1200.0,
+    "male": 1500.0,
+    "unspecified": 1350.0,
+}
 
 ACTIVITY_MULTIPLIERS: dict[str, float] = {
     "sedentary": 1.2,
@@ -62,6 +72,18 @@ def get_or_create_body_profile(db: Session, user_id: int) -> UserBodyProfile:
         db.commit()
         db.refresh(profile)
     return profile
+
+
+def get_or_create_goal_plan(db: Session, user_id: int) -> UserGoalPlan:
+    plan = db.scalar(
+        select(UserGoalPlan).where(UserGoalPlan.user_id == user_id)
+    )
+    if plan is None:
+        plan = UserGoalPlan(user_id=user_id)
+        db.add(plan)
+        db.commit()
+        db.refresh(plan)
+    return plan
 
 
 def _get_latest_weight(db: Session, user_id: int) -> WeightLog | None:
@@ -227,7 +249,243 @@ def compute_body_metrics(
     )
 
 
+def _compute_balanced_macros(
+    target_calories: float,
+    ref_weight_kg: float,
+) -> tuple[float, float, float]:
+    protein_kcal = max(
+        0.20 * target_calories,
+        min(0.35 * target_calories, ref_weight_kg * 1.6 * 4.0),
+    )
+    protein_g = round(protein_kcal / 4.0, 0)
+    fat_g = round((0.28 * target_calories) / 9.0, 0)
+    carbs_g = max(
+        0.0, round((target_calories - protein_g * 4.0 - fat_g * 9.0) / 4.0, 0)
+    )
+    return protein_g, carbs_g, fat_g
+
+
+def compute_recommended_goals(
+    db: Session,
+    profile: UserBodyProfile,
+    plan: UserGoalPlan,
+    computed: ComputedBodyMetrics,
+) -> RecommendedGoalTargets:
+    missing_inputs: list[str] = []
+    if computed.latest_weight_kg is None:
+        missing_inputs.append("weight")
+    if profile.height_cm is None:
+        missing_inputs.append("height")
+    if profile.birth_year is None:
+        missing_inputs.append("birth_year")
+
+    if missing_inputs or computed.tdee_kcal is None:
+        return RecommendedGoalTargets(
+            available=False,
+            missing_inputs=missing_inputs,
+            tdee_kcal=computed.tdee_kcal,
+        )
+
+    tdee_kcal = float(computed.tdee_kcal)
+    latest_weight_kg = float(computed.latest_weight_kg)  # type: ignore[arg-type]
+
+    effective_pace_kg = (
+        0.0
+        if plan.goal_type == "maintain"
+        else max(0.0, float(plan.pace_kg_per_month))
+    )
+    raw_delta = (effective_pace_kg * KCAL_PER_KG) / DAYS_PER_MONTH
+    if plan.goal_type == "lose":
+        signed_delta = -raw_delta
+    elif plan.goal_type == "gain":
+        signed_delta = raw_delta
+    else:
+        signed_delta = 0.0
+    daily_delta = round(signed_delta, 0)
+
+    floor = MIN_CALORIES_BY_SEX.get(profile.sex, 1350.0)
+    calorie_floor_applied = False
+    warning: str | None = None
+    if tdee_kcal + daily_delta < floor:
+        target_calories = floor
+        calorie_floor_applied = True
+        warning = (
+            f"Clamped to safe minimum of {int(floor):,} kcal/day. "
+            "Consider a slower pace."
+        )
+    else:
+        target_calories = max(
+            floor, round((tdee_kcal + daily_delta) / 10.0) * 10.0
+        )
+        if plan.goal_type == "lose" and -daily_delta > 1000.0:
+            warning = (
+                "Aggressive deficit (> 1,000 kcal/day). "
+                "Consider a slower pace."
+            )
+        elif plan.goal_type == "gain" and daily_delta > 750.0:
+            warning = (
+                "Aggressive surplus (> 750 kcal/day). "
+                "Consider a slower pace."
+            )
+
+    if (
+        plan.goal_type == "lose"
+        and profile.goal_weight_kg is not None
+        and profile.goal_weight_kg < latest_weight_kg
+    ):
+        ref_weight_kg = float(profile.goal_weight_kg)
+    else:
+        ref_weight_kg = latest_weight_kg
+
+    preset = plan.macro_preset
+    if preset == "high_protein":
+        protein_kcal = max(
+            0.25 * target_calories,
+            min(0.42 * target_calories, ref_weight_kg * 2.0 * 4.0),
+        )
+        protein_g = round(protein_kcal / 4.0, 0)
+        fat_g = round((0.25 * target_calories) / 9.0, 0)
+        carbs_g = max(
+            0.0,
+            round((target_calories - protein_g * 4.0 - fat_g * 9.0) / 4.0, 0),
+        )
+    elif preset == "low_carb":
+        protein_kcal = max(
+            0.25 * target_calories,
+            min(0.40 * target_calories, ref_weight_kg * 1.8 * 4.0),
+        )
+        protein_g = round(protein_kcal / 4.0, 0)
+        carbs_g = round(min((0.15 * target_calories) / 4.0, 100.0), 0)
+        fat_g = max(
+            0.0,
+            round((target_calories - protein_g * 4.0 - carbs_g * 4.0) / 9.0, 0),
+        )
+    elif preset == "custom":
+        active_goal = _get_active_goal(db, profile.user_id)
+        if active_goal is not None:
+            p_kcal = max(0.0, float(active_goal.protein_g) * 4.0)
+            c_kcal = max(0.0, float(active_goal.carbs_g) * 4.0)
+            f_kcal = max(0.0, float(active_goal.fat_g) * 9.0)
+            ratio_sum = p_kcal + c_kcal + f_kcal
+        else:
+            p_kcal = c_kcal = f_kcal = ratio_sum = 0.0
+
+        if ratio_sum > 0:
+            protein_g = round((target_calories * (p_kcal / ratio_sum)) / 4.0, 0)
+            fat_g = round((target_calories * (f_kcal / ratio_sum)) / 9.0, 0)
+            carbs_g = max(
+                0.0,
+                round((target_calories - protein_g * 4.0 - fat_g * 9.0) / 4.0, 0),
+            )
+        else:
+            protein_g, carbs_g, fat_g = _compute_balanced_macros(
+                target_calories, ref_weight_kg
+            )
+    else:
+        protein_g, carbs_g, fat_g = _compute_balanced_macros(
+            target_calories, ref_weight_kg
+        )
+
+    fiber_g = round(max(20.0, (target_calories / 1000.0) * 14.0), 0)
+
+    estimated_months_to_goal: float | None = None
+    estimated_goal_date: date | None = None
+    if profile.goal_weight_kg is not None and effective_pace_kg > 0:
+        distance_kg: float | None = None
+        if plan.goal_type == "lose" and profile.goal_weight_kg < latest_weight_kg:
+            distance_kg = latest_weight_kg - float(profile.goal_weight_kg)
+        elif plan.goal_type == "gain" and profile.goal_weight_kg > latest_weight_kg:
+            distance_kg = float(profile.goal_weight_kg) - latest_weight_kg
+
+        if distance_kg is not None and distance_kg > 0:
+            months = distance_kg / effective_pace_kg
+            estimated_months_to_goal = round(months, 1)
+            if months <= 120:
+                estimated_goal_date = date.today() + timedelta(
+                    days=int(round(months * DAYS_PER_MONTH))
+                )
+
+    return RecommendedGoalTargets(
+        available=True,
+        missing_inputs=[],
+        tdee_kcal=tdee_kcal,
+        daily_calorie_delta=daily_delta,
+        calories_kcal=target_calories,
+        protein_g=protein_g,
+        carbs_g=carbs_g,
+        fat_g=fat_g,
+        fiber_g=fiber_g,
+        calorie_floor_applied=calorie_floor_applied,
+        warning=warning,
+        estimated_months_to_goal=estimated_months_to_goal,
+        estimated_goal_date=estimated_goal_date,
+    )
+
+
+def apply_recommended_goals_for_user(db: Session, user_id: int) -> UserGoal:
+    profile = get_or_create_body_profile(db, user_id)
+    plan = get_or_create_goal_plan(db, user_id)
+    computed = compute_body_metrics(db, profile)
+    recommended = compute_recommended_goals(db, profile, plan, computed)
+    if not recommended.available:
+        missing = ", ".join(recommended.missing_inputs)
+        raise ValueError(
+            f"Cannot apply recommended goals; missing required inputs: {missing}"
+        )
+
+    latest_goal = _get_active_goal(db, user_id)
+    sugar_g = float(latest_goal.sugar_g) if latest_goal is not None else 50.0
+    sodium_mg = float(latest_goal.sodium_mg) if latest_goal is not None else 2300.0
+
+    today = date.today()
+    goal = db.scalar(
+        select(UserGoal).where(
+            UserGoal.user_id == user_id,
+            UserGoal.effective_from == today,
+        )
+    )
+    if goal is None:
+        goal = UserGoal(user_id=user_id, effective_from=today)
+        db.add(goal)
+
+    goal.calories_kcal = float(recommended.calories_kcal)  # type: ignore[arg-type]
+    goal.protein_g = float(recommended.protein_g)  # type: ignore[arg-type]
+    goal.carbs_g = float(recommended.carbs_g)  # type: ignore[arg-type]
+    goal.fat_g = float(recommended.fat_g)  # type: ignore[arg-type]
+    goal.fiber_g = float(recommended.fiber_g)  # type: ignore[arg-type]
+    goal.sugar_g = sugar_g
+    goal.sodium_mg = sodium_mg
+
+    db.commit()
+    db.refresh(goal)
+    return goal
+
+
+def sync_goals_if_auto_enabled(db: Session, user_id: int) -> bool:
+    plan = db.scalar(
+        select(UserGoalPlan).where(UserGoalPlan.user_id == user_id)
+    )
+    if plan is None or not plan.auto_sync_goals:
+        return False
+    try:
+        apply_recommended_goals_for_user(db, user_id)
+    except ValueError:
+        return False
+    return True
+
+
 def build_body_profile_out(db: Session, profile: UserBodyProfile) -> BodyProfileOut:
+    plan = get_or_create_goal_plan(db, profile.user_id)
+    computed = compute_body_metrics(db, profile)
+    recommended = compute_recommended_goals(db, profile, plan, computed)
+    goal_plan_out = GoalPlanOut(
+        goal_type=plan.goal_type,  # type: ignore[arg-type]
+        pace_kg_per_month=float(plan.pace_kg_per_month),
+        pace_lb_per_month=round(float(plan.pace_kg_per_month) * KG_TO_LB, 2),
+        macro_preset=plan.macro_preset,  # type: ignore[arg-type]
+        auto_sync_goals=bool(plan.auto_sync_goals),
+        recommended=recommended,
+    )
     return BodyProfileOut(
         height_cm=profile.height_cm,
         birth_year=profile.birth_year,
@@ -239,7 +497,8 @@ def build_body_profile_out(db: Session, profile: UserBodyProfile) -> BodyProfile
         hip_cm=profile.hip_cm,
         visible_metrics=parse_visible_metrics(profile.visible_metrics_json),
         updated_at=profile.updated_at,
-        computed=compute_body_metrics(db, profile),
+        computed=computed,
+        goal_plan=goal_plan_out,
     )
 
 
@@ -249,6 +508,7 @@ def update_body_profile(
     payload: BodyProfileUpdate,
 ) -> UserBodyProfile:
     profile = get_or_create_body_profile(db, user_id)
+    plan = get_or_create_goal_plan(db, user_id)
     fields_set = payload.model_fields_set
 
     for field_name in _NULLABLE_MEASUREMENT_FIELDS:
@@ -267,8 +527,23 @@ def update_body_profile(
                 current[key] = value
         profile.visible_metrics_json = json.dumps(current)
 
+    if "goal_type" in fields_set and payload.goal_type is not None:
+        plan.goal_type = payload.goal_type
+    if "pace_kg_per_month" in fields_set and payload.pace_kg_per_month is not None:
+        plan.pace_kg_per_month = float(payload.pace_kg_per_month)
+    if "macro_preset" in fields_set and payload.macro_preset is not None:
+        plan.macro_preset = payload.macro_preset
+    if "auto_sync_goals" in fields_set and payload.auto_sync_goals is not None:
+        plan.auto_sync_goals = bool(payload.auto_sync_goals)
+
     profile.updated_at = utcnow()
+    plan.updated_at = utcnow()
     db.add(profile)
+    db.add(plan)
     db.commit()
+    db.refresh(profile)
+    db.refresh(plan)
+
+    sync_goals_if_auto_enabled(db, user_id)
     db.refresh(profile)
     return profile

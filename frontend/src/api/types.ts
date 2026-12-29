@@ -600,6 +600,35 @@ export interface ComputedBodyMetrics {
   protein_goal_g_per_lb: number | null;
 }
 
+export type GoalType = 'lose' | 'maintain' | 'gain';
+
+export type MacroPreset = 'balanced' | 'high_protein' | 'low_carb' | 'custom';
+
+export interface RecommendedGoalTargets {
+  available: boolean;
+  missing_inputs: string[];
+  tdee_kcal: number | null;
+  daily_calorie_delta: number | null;
+  calories_kcal: number | null;
+  protein_g: number | null;
+  carbs_g: number | null;
+  fat_g: number | null;
+  fiber_g: number | null;
+  calorie_floor_applied: boolean;
+  warning: string | null;
+  estimated_months_to_goal: number | null;
+  estimated_goal_date: string | null;
+}
+
+export interface GoalPlanOut {
+  goal_type: GoalType;
+  pace_kg_per_month: number;
+  pace_lb_per_month: number;
+  macro_preset: MacroPreset;
+  auto_sync_goals: boolean;
+  recommended: RecommendedGoalTargets;
+}
+
 export interface BodyProfileOut {
   height_cm: number | null;
   birth_year: number | null;
@@ -612,6 +641,7 @@ export interface BodyProfileOut {
   visible_metrics: VisibleMetricsMap;
   updated_at: string;
   computed: ComputedBodyMetrics;
+  goal_plan: GoalPlanOut;
 }
 
 export interface BodyProfileUpdateInput {
@@ -624,4 +654,8 @@ export interface BodyProfileUpdateInput {
   neck_cm?: number | null;
   hip_cm?: number | null;
   visible_metrics?: VisibleMetricsMap | null;
+  goal_type?: GoalType;
+  pace_kg_per_month?: number;
+  macro_preset?: MacroPreset;
+  auto_sync_goals?: boolean;
 }

@@ -35,6 +35,45 @@ function fmtSignedWeight(deltaKg: number, unitSystem: 'imperial' | 'metric'): st
   return `${sign}${val.toFixed(1)} ${unit}`;
 }
 
+const MONTH_ABBR = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+];
+
+function formatGoalDate(isoDate: string | null | undefined): string | null {
+  if (!isoDate) return null;
+  const parts = isoDate.split('-');
+  if (parts.length !== 3) return isoDate;
+  const month = MONTH_ABBR[Number(parts[1]) - 1];
+  return month ? `${month} ${parts[0]}` : isoDate;
+}
+
+function formatPlanLine(
+  goalPlan: BodyProfileOut['goal_plan'],
+  unitSystem: 'imperial' | 'metric',
+): string {
+  if (goalPlan.goal_type === 'maintain') {
+    return 'Plan: Maintain';
+  }
+  const verb = goalPlan.goal_type === 'lose' ? 'Lose' : 'Gain';
+  const paceVal =
+    unitSystem === 'imperial' ? goalPlan.pace_lb_per_month : goalPlan.pace_kg_per_month;
+  const unit = unitSystem === 'imperial' ? 'lb' : 'kg';
+  const delta = Math.round(goalPlan.recommended.daily_calorie_delta ?? 0);
+  const deltaStr = delta === 0 ? '0 kcal/day' : delta > 0 ? `+${delta} kcal/day` : `−${Math.abs(delta)} kcal/day`;
+  return `Plan: ${verb} ${Number(paceVal.toFixed(1))} ${unit}/mo (${deltaStr})`;
+}
+
 function MissingPrompt({ label }: { label: string }) {
   return (
     <Link
@@ -197,6 +236,11 @@ export function BodyMetricsPanel({ profile, unitSystem, onCustomize }: BodyMetri
                             : `+${Math.round(computed.calorie_goal_vs_tdee)} kcal surplus vs goal`}
                       </span>
                     )}
+                  {profile?.goal_plan.recommended.available && (
+                    <p className="mt-1.5 text-[11px] tabular-nums text-zinc-600 dark:text-zinc-400">
+                      {formatPlanLine(profile.goal_plan, unitSystem)}
+                    </p>
+                  )}
                 </>
               ) : (
                 <MissingPrompt label="Add height, birth year & weight" />
@@ -225,6 +269,15 @@ export function BodyMetricsPanel({ profile, unitSystem, onCustomize }: BodyMetri
                       Log a weigh-in to see delta
                     </p>
                   )}
+                  {profile.goal_plan.recommended.estimated_months_to_goal !== null &&
+                    profile.goal_plan.recommended.estimated_months_to_goal !== undefined && (
+                      <p className="mt-1 text-[11px] tabular-nums text-emerald-700 dark:text-emerald-400">
+                        ~{profile.goal_plan.recommended.estimated_months_to_goal.toFixed(1)} mo
+                        {formatGoalDate(profile.goal_plan.recommended.estimated_goal_date)
+                          ? ` · Est. ${formatGoalDate(profile.goal_plan.recommended.estimated_goal_date)}`
+                          : ''}
+                      </p>
+                    )}
                 </>
               ) : (
                 <MissingPrompt label="Set goal weight" />

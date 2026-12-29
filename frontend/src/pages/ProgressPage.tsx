@@ -154,16 +154,23 @@ export function ProgressPage() {
     enabled: activeTab === 'weight',
   });
 
+  const invalidateAfterWeightChange = () =>
+    Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['weight-history'] }),
+      queryClient.invalidateQueries({ queryKey: ['body-profile'] }),
+      queryClient.invalidateQueries({ queryKey: ['goals'] }),
+      queryClient.invalidateQueries({ queryKey: ['diary'] }),
+      queryClient.invalidateQueries({ queryKey: ['logs-summary'] }),
+      queryClient.invalidateQueries({ queryKey: ['nutrition-stats'] }),
+    ]);
+
   const addWeightMutation = useMutation({
     mutationFn: createWeightEntry,
     onSuccess: () => {
       setWeightInput('');
       setNote('');
       setFormError(null);
-      void Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['weight-history'] }),
-        queryClient.invalidateQueries({ queryKey: ['body-profile'] }),
-      ]);
+      void invalidateAfterWeightChange();
     },
     onError: (err) => {
       setFormError(getErrorMessage(err, 'Failed to save weight entry.'));
@@ -173,10 +180,7 @@ export function ProgressPage() {
   const deleteWeightMutation = useMutation({
     mutationFn: deleteWeightEntry,
     onSuccess: () => {
-      void Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['weight-history'] }),
-        queryClient.invalidateQueries({ queryKey: ['body-profile'] }),
-      ]);
+      void invalidateAfterWeightChange();
     },
   });
 

@@ -1,13 +1,16 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.models.user import User
+from app.routers.goals import build_user_goal_out, get_or_create_carb_settings
+from app.schemas.goals import UserGoalOut
 from app.schemas.profile import BodyProfileOut, BodyProfileUpdate
 from app.services.auth import get_current_user
 from app.services.profile import (
+    apply_recommended_goals_for_user,
     build_body_profile_out,
     get_or_create_body_profile,
     update_body_profile,
@@ -33,3 +36,19 @@ def put_body_profile(
 ) -> BodyProfileOut:
     profile = update_body_profile(db, current_user.id, payload)
     return build_body_profile_out(db, profile)
+
+
+@router.post("/body/apply-goals", response_model=UserGoalOut)
+def apply_body_goals(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> UserGoalOut:
+    try:
+        goal = apply_recommended_goals_for_user(db, current_user.id)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    carb_settings = get_or_create_carb_settings(db, current_user.id)
+    return build_user_goal_out(goal, carb_settings)

@@ -388,3 +388,9 @@ export function updateBodyProfile(input: BodyProfileUpdateInput): Promise<BodyPr
     body: JSON.stringify(input),
   });
 }
+
+export function applyRecommendedGoals(): Promise<UserGoals> {
+  return apiFetch<UserGoals>('/api/profile/body/apply-goals', {
+    method: 'POST',
+  });
+}

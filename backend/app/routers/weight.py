@@ -12,6 +12,7 @@ from app.services.diary import (
     get_weight_history,
     upsert_weight_entry,
 )
+from app.services.profile import sync_goals_if_auto_enabled
 
 router = APIRouter(prefix="/weight", tags=["weight"])
 
@@ -33,7 +34,9 @@ def upsert_weight_route(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> WeightEntryOut:
-    return upsert_weight_entry(db, current_user, payload)
+    entry = upsert_weight_entry(db, current_user, payload)
+    sync_goals_if_auto_enabled(db, current_user.id)
+    return entry
 
 
 @router.delete("/{log_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -43,4 +46,5 @@ def delete_weight_route(
     db: Session = Depends(get_db),
 ) -> Response:
     delete_weight_entry(db, current_user, log_id)
+    sync_goals_if_auto_enabled(db, current_user.id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

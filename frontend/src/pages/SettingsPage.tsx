@@ -3,6 +3,7 @@ import type { FormEvent } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertCircle,
+  AlertTriangle,
   CheckCircle2,
   Database,
   KeyRound,
@@ -13,11 +14,13 @@ import {
   Save,
   ShieldCheck,
   Sparkles,
+  Target,
   User as UserIcon,
   Users,
 } from 'lucide-react';
 import {
   ApiError,
+  applyRecommendedGoals,
   changePassword,
   fetchBodyProfile,
   fetchGoals,
@@ -31,8 +34,11 @@ import {
 } from '../api/client';
 import type {
   ActivityLevel,
+  BodyProfileOut,
   BodyProfileUpdateInput,
   CarbMode,
+  GoalType,
+  MacroPreset,
   SexOption,
   UserGoals,
   VisibleMetricsMap,
@@ -98,6 +104,65 @@ function cmToFtIn(cm: number): { ft: string; inches: string } {
     return { ft: String(ft + 1), inches: '0' };
   }
   return { ft: String(ft), inches: String(rem).replace(/\.0$/, '') };
+}
+
+const MACRO_PRESET_OPTIONS: Array<{ value: MacroPreset; label: string; hint: string }> = [
+  { value: 'balanced', label: 'Balanced', hint: '1.6 g/kg protein, ~28% fat' },
+  { value: 'high_protein', label: 'High Protein', hint: '2.0 g/kg protein, ~25% fat' },
+  { value: 'low_carb', label: 'Low Carb', hint: '1.8 g/kg protein, ≤100g carbs' },
+  { value: 'custom', label: 'Keep My Macro Ratio', hint: 'Scales your current P/C/F split' },
+];
+
+const PACE_PRESETS_IMPERIAL = [2, 4, 6, 8];
+const PACE_PRESETS_METRIC = [1, 2, 3, 4];
+
+const MONTH_ABBR = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+];
+
+function formatGoalDate(isoDate: string | null | undefined): string | null {
+  if (!isoDate) return null;
+  const parts = isoDate.split('-');
+  if (parts.length !== 3) return isoDate;
+  const monthIdx = Number(parts[1]) - 1;
+  const month = MONTH_ABBR[monthIdx];
+  return month ? `${month} ${parts[0]}` : isoDate;
+}
+
+function formatPlanSummary(
+  goalPlan: BodyProfileOut['goal_plan'],
+  unitSystem: 'imperial' | 'metric',
+): string {
+  if (goalPlan.goal_type === 'maintain') {
+    return 'Maintain';
+  }
+  const verb = goalPlan.goal_type === 'lose' ? 'Lose' : 'Gain';
+  const paceVal =
+    unitSystem === 'imperial' ? goalPlan.pace_lb_per_month : goalPlan.pace_kg_per_month;
+  const unit = unitSystem === 'imperial' ? 'lb' : 'kg';
+  const paceStr = Number(paceVal.toFixed(1)).toString();
+  return `${verb} ${paceStr} ${unit}/mo`;
+}
+
+function formatMissingInputs(inputs: string[]): string {
+  return inputs
+    .map((key) => {
+      if (key === 'birth_year') return 'birth year';
+      if (key === 'weight') return 'latest weigh-in';
+      return key;
+    })
+    .join(', ');
 }
 
 function parseOptionalPositive(raw: string): number | null | 'invalid' {
@@ -317,6 +382,11 @@ export function SettingsPage() {
   const [neckInput, setNeckInput] = useState('');
   const [hipInput, setHipInput] = useState('');
   const [visibleMetricsDraft, setVisibleMetricsDraft] = useState<VisibleMetricsMap>({});
+  const [goalType, setGoalType] = useState<GoalType>('maintain');
+  const [paceInput, setPaceInput] = useState('0');
+  const [macroPreset, setMacroPreset] = useState<MacroPreset>('balanced');
+  const [autoSyncGoals, setAutoSyncGoals] = useState(false);
+  const [applyingGoals, setApplyingGoals] = useState(false);
   const [bodyMsg, setBodyMsg] = useState<string | null>(null);
   const [bodyErr, setBodyErr] = useState<string | null>(null);
 
@@ -368,13 +438,32 @@ export function SettingsPage() {
         : '',
     );
     setVisibleMetricsDraft(bp.visible_metrics ?? {});
+    if (bp.goal_plan) {
+      setGoalType(bp.goal_plan.goal_type);
+      const paceVal =
+        activeUnitSystem === 'imperial'
+          ? bp.goal_plan.pace_lb_per_month
+          : bp.goal_plan.pace_kg_per_month;
+      setPaceInput(fmtOpt(paceVal, 2));
+      setMacroPreset(bp.goal_plan.macro_preset);
+      setAutoSyncGoals(bp.goal_plan.auto_sync_goals);
+    }
   }, [bodyProfileQuery.data, activeUnitSystem]);
+
+  const invalidateGoalCaches = () =>
+    Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['goals'] }),
+      queryClient.invalidateQueries({ queryKey: ['body-profile'] }),
+      queryClient.invalidateQueries({ queryKey: ['diary'] }),
+      queryClient.invalidateQueries({ queryKey: ['logs-summary'] }),
+      queryClient.invalidateQueries({ queryKey: ['nutrition-stats'] }),
+    ]);
 
   const bodyProfileMutation = useMutation({
     mutationFn: updateBodyProfile,
     onSuccess: (updated) => {
       queryClient.setQueryData(['body-profile'], updated);
-      void queryClient.invalidateQueries({ queryKey: ['body-profile'] });
+      void invalidateGoalCaches();
       setBodyErr(null);
       setBodyMsg('Body profile saved.');
     },
@@ -384,11 +473,7 @@ export function SettingsPage() {
     },
   });
 
-  const handleSaveBodyProfile = (e: FormEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    setBodyMsg(null);
-    setBodyErr(null);
-
+  const buildBodyProfilePayload = (): BodyProfileUpdateInput | null => {
     let heightCmVal: number | null = null;
     if (activeUnitSystem === 'imperial') {
       const ftTrim = heightFt.trim();
@@ -398,12 +483,12 @@ export function SettingsPage() {
         const inches = inTrim ? Number(inTrim) : 0;
         if (!Number.isFinite(ft) || !Number.isFinite(inches) || ft < 0 || inches < 0) {
           setBodyErr('Enter valid feet and inches for height.');
-          return;
+          return null;
         }
         const totalCm = (ft * 12 + inches) * CM_PER_IN;
         if (totalCm < 50 || totalCm > 300) {
           setBodyErr('Height must be between 50 cm and 300 cm.');
-          return;
+          return null;
         }
         heightCmVal = Number(totalCm.toFixed(2));
       }
@@ -411,7 +496,7 @@ export function SettingsPage() {
       const parsed = parseOptionalPositive(heightCm);
       if (parsed === 'invalid' || (parsed !== null && (parsed < 50 || parsed > 300))) {
         setBodyErr('Height must be between 50 cm and 300 cm.');
-        return;
+        return null;
       }
       heightCmVal = parsed === null ? null : Number(parsed.toFixed(2));
     }
@@ -421,7 +506,7 @@ export function SettingsPage() {
       const parsed = Number(birthYear.trim());
       if (!Number.isInteger(parsed) || parsed < 1900 || parsed > 2025) {
         setBodyErr('Birth year must be a whole year between 1900 and 2025.');
-        return;
+        return null;
       }
       birthYearVal = parsed;
     }
@@ -429,7 +514,7 @@ export function SettingsPage() {
     const goalWeightParsed = parseOptionalPositive(goalWeightInput);
     if (goalWeightParsed === 'invalid') {
       setBodyErr('Goal weight must be a positive number.');
-      return;
+      return null;
     }
     const goalWeightKgVal =
       goalWeightParsed === null
@@ -442,7 +527,7 @@ export function SettingsPage() {
           );
     if (goalWeightKgVal !== null && (goalWeightKgVal < 20 || goalWeightKgVal > 500)) {
       setBodyErr('Goal weight must be between 20 kg and 500 kg.');
-      return;
+      return null;
     }
 
     const convertMeasure = (raw: string, label: string, minCm: number, maxCm: number) => {
@@ -467,7 +552,7 @@ export function SettingsPage() {
       hipCmVal = convertMeasure(hipInput, 'Hip', 40, 300);
     } catch (err) {
       setBodyErr(err instanceof Error ? err.message : 'Invalid measurement.');
-      return;
+      return null;
     }
 
     const payload: BodyProfileUpdateInput = {
@@ -480,9 +565,75 @@ export function SettingsPage() {
       neck_cm: neckCmVal,
       hip_cm: hipCmVal,
       visible_metrics: visibleMetricsDraft,
+      goal_type: goalType,
+      macro_preset: macroPreset,
+      auto_sync_goals: autoSyncGoals,
     };
 
+    if (goalType !== 'maintain') {
+      const trimmedPace = paceInput.trim();
+      const paceParsed = trimmedPace ? Number(trimmedPace) : 0;
+      if (!Number.isFinite(paceParsed) || paceParsed < 0) {
+        setBodyErr('Monthly pace must be a non-negative number.');
+        return null;
+      }
+      const paceKg = activeUnitSystem === 'imperial' ? paceParsed / KG_TO_LB : paceParsed;
+      if (paceKg > 10) {
+        setBodyErr(
+          activeUnitSystem === 'imperial'
+            ? 'Monthly pace cannot exceed 22 lb/month.'
+            : 'Monthly pace cannot exceed 10 kg/month.',
+        );
+        return null;
+      }
+      payload.pace_kg_per_month = Number(paceKg.toFixed(3));
+    }
+
+    return payload;
+  };
+
+  const handleSaveBodyProfile = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    setBodyMsg(null);
+    setBodyErr(null);
+
+    const payload = buildBodyProfilePayload();
+    if (!payload) return;
     bodyProfileMutation.mutate(payload);
+  };
+
+  const handleApplyRecommendedGoals = async (saveDraftFirst: boolean) => {
+    setBodyMsg(null);
+    setBodyErr(null);
+    setGoalsMsg(null);
+    setGoalsErr(null);
+    setApplyingGoals(true);
+
+    try {
+      if (saveDraftFirst) {
+        const payload = buildBodyProfilePayload();
+        if (!payload) {
+          return;
+        }
+        const savedProfile = await updateBodyProfile(payload);
+        queryClient.setQueryData(['body-profile'], savedProfile);
+      }
+
+      const appliedGoals = await applyRecommendedGoals();
+      queryClient.setQueryData(['goals'], appliedGoals);
+      await invalidateGoalCaches();
+      setBodyMsg('Applied recommended daily goals.');
+      setGoalsMsg('Applied recommended daily goals from your body profile.');
+    } catch (err) {
+      const msg = getErrorMessage(err, 'Failed to apply recommended goals.');
+      if (saveDraftFirst) {
+        setBodyErr(msg);
+      } else {
+        setGoalsErr(msg);
+      }
+    } finally {
+      setApplyingGoals(false);
+    }
   };
 
   // Sharing state
@@ -647,6 +798,46 @@ export function SettingsPage() {
           >
             <CheckCircle2 className="h-4 w-4 shrink-0" />
             <span>{goalsMsg}</span>
+          </div>
+        )}
+
+        {bodyProfileQuery.data?.goal_plan.recommended.available && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-emerald-600/30 bg-emerald-50/70 px-3.5 py-2.5 text-xs dark:border-emerald-500/30 dark:bg-emerald-950/30">
+            <div className="min-w-0 space-y-0.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <Target className="h-3.5 w-3.5 shrink-0 text-emerald-700 dark:text-emerald-400" />
+                <span className="font-semibold text-emerald-900 dark:text-emerald-200">
+                  Biometric Target: {formatPlanSummary(bodyProfileQuery.data.goal_plan, activeUnitSystem)}
+                </span>
+                {bodyProfileQuery.data.goal_plan.auto_sync_goals && (
+                  <span className="rounded-sm border border-emerald-600/30 bg-white px-1.5 py-px text-[10px] font-medium text-emerald-700 dark:border-emerald-500/40 dark:bg-zinc-900 dark:text-emerald-300">
+                    Auto-synced
+                  </span>
+                )}
+              </div>
+              <p className="tabular-nums text-zinc-700 dark:text-zinc-300">
+                Recommended:{' '}
+                <span className="font-semibold">
+                  {Math.round(bodyProfileQuery.data.goal_plan.recommended.calories_kcal ?? 0).toLocaleString()} kcal
+                </span>{' '}
+                · P {Math.round(bodyProfileQuery.data.goal_plan.recommended.protein_g ?? 0)}g · C{' '}
+                {Math.round(bodyProfileQuery.data.goal_plan.recommended.carbs_g ?? 0)}g · F{' '}
+                {Math.round(bodyProfileQuery.data.goal_plan.recommended.fat_g ?? 0)}g · Fiber{' '}
+                {Math.round(bodyProfileQuery.data.goal_plan.recommended.fiber_g ?? 0)}g
+              </p>
+            </div>
+
+            {!bodyProfileQuery.data.goal_plan.auto_sync_goals && (
+              <button
+                type="button"
+                onClick={() => void handleApplyRecommendedGoals(false)}
+                disabled={applyingGoals}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-emerald-700 disabled:opacity-60"
+              >
+                {applyingGoals && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                <span>Apply</span>
+              </button>
+            )}
           </div>
         )}
 
@@ -1172,6 +1363,213 @@ export function SettingsPage() {
               />
             </div>
           </div>
+        </div>
+
+        {/* Weight Goal & Pace */}
+        <div className="space-y-4 border-t border-zinc-200 pt-4 dark:border-zinc-800">
+          <div>
+            <h3 className="text-xs font-semibold uppercase tracking-wide text-zinc-700 dark:text-zinc-300">
+              Weight Goal &amp; Pace
+            </h3>
+            <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
+              Calculate recommended daily calories, macros, and fiber from your TDEE and chosen
+              monthly pace.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-3 gap-2">
+            {(
+              [
+                { value: 'lose', label: 'Lose Weight' },
+                { value: 'maintain', label: 'Maintain' },
+                { value: 'gain', label: 'Gain Weight' },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                onClick={() => setGoalType(opt.value)}
+                className={[
+                  'rounded-md border px-3 py-2 text-xs font-medium transition-colors',
+                  goalType === opt.value
+                    ? 'border-emerald-600 bg-emerald-50 text-emerald-800 dark:border-emerald-500 dark:bg-emerald-950/60 dark:text-emerald-300'
+                    : 'border-zinc-300 bg-white text-zinc-600 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-400 dark:hover:bg-zinc-800',
+                ].join(' ')}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            {goalType !== 'maintain' && (
+              <div className="space-y-2">
+                <label htmlFor="body-pace" className={LABEL_CLASS}>
+                  Monthly Pace ({activeUnitSystem === 'imperial' ? 'lb/month' : 'kg/month'})
+                </label>
+                <input
+                  id="body-pace"
+                  type="number"
+                  step="0.1"
+                  min="0"
+                  max={activeUnitSystem === 'imperial' ? 22 : 10}
+                  value={paceInput}
+                  onChange={(e) => setPaceInput(e.target.value)}
+                  placeholder={activeUnitSystem === 'imperial' ? 'e.g., 4' : 'e.g., 2'}
+                  className={`${INPUT_CLASS} tabular-nums`}
+                />
+                <div className="flex flex-wrap gap-1.5">
+                  {(activeUnitSystem === 'imperial'
+                    ? PACE_PRESETS_IMPERIAL
+                    : PACE_PRESETS_METRIC
+                  ).map((preset) => {
+                    const presetUnit = activeUnitSystem === 'imperial' ? 'lb/mo' : 'kg/mo';
+                    const isSelected = Number(paceInput) === preset;
+                    return (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => setPaceInput(String(preset))}
+                        className={[
+                          'rounded-full border px-2.5 py-0.5 text-[11px] font-medium tabular-nums transition-colors',
+                          isSelected
+                            ? 'border-emerald-600 bg-emerald-50 text-emerald-800 dark:border-emerald-500 dark:bg-emerald-950/60 dark:text-emerald-300'
+                            : 'border-zinc-300 bg-white text-zinc-600 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-400 dark:hover:bg-zinc-800',
+                        ].join(' ')}
+                      >
+                        {preset} {presetUnit}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <div className={goalType === 'maintain' ? 'sm:col-span-2' : ''}>
+              <label htmlFor="body-macro-preset" className={LABEL_CLASS}>
+                Macro Strategy
+              </label>
+              <select
+                id="body-macro-preset"
+                value={macroPreset}
+                onChange={(e) => setMacroPreset(e.target.value as MacroPreset)}
+                className={INPUT_CLASS}
+              >
+                {MACRO_PRESET_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label} — {opt.hint}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <label className="flex cursor-pointer items-center gap-2.5 text-sm text-zinc-800 dark:text-zinc-200">
+            <input
+              type="checkbox"
+              checked={autoSyncGoals}
+              onChange={(e) => setAutoSyncGoals(e.target.checked)}
+              className="h-4 w-4 rounded-sm border-zinc-300 text-emerald-600 accent-emerald-600"
+            />
+            <span>Auto-update daily calorie &amp; macro goals when I log weight or edit biometrics</span>
+          </label>
+
+          {/* Recommended Daily Targets Preview */}
+          {(() => {
+            const rec = bodyProfileQuery.data?.goal_plan.recommended;
+            if (!rec) return null;
+            if (!rec.available) {
+              return (
+                <div className="rounded-md border border-dashed border-zinc-300 bg-zinc-50 p-3 text-xs text-zinc-600 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-400">
+                  Add missing inputs ({formatMissingInputs(rec.missing_inputs)}) and save to
+                  calculate recommended daily targets.
+                </div>
+              );
+            }
+            const delta = Math.round(rec.daily_calorie_delta ?? 0);
+            const deltaText = delta === 0 ? '± 0' : delta > 0 ? `+ ${delta}` : `− ${Math.abs(delta)}`;
+            const etaDate = formatGoalDate(rec.estimated_goal_date);
+            return (
+              <div className="space-y-3 rounded-md border border-emerald-600/30 bg-emerald-50/50 p-3.5 dark:border-emerald-500/30 dark:bg-emerald-950/20">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-[11px] font-semibold uppercase tracking-wide text-emerald-800 dark:text-emerald-300">
+                      Recommended Daily Targets (saved plan)
+                    </p>
+                    <p className="mt-0.5 text-xs tabular-nums text-zinc-700 dark:text-zinc-300">
+                      TDEE {Math.round(rec.tdee_kcal ?? 0).toLocaleString()} {deltaText} ={' '}
+                      <span className="font-semibold text-zinc-900 dark:text-zinc-100">
+                        {Math.round(rec.calories_kcal ?? 0).toLocaleString()} kcal/day
+                      </span>
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleApplyRecommendedGoals(true)}
+                    disabled={applyingGoals || bodyProfileMutation.isPending}
+                    className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-emerald-700 disabled:opacity-60"
+                  >
+                    {applyingGoals && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    <span>Apply Recommended Goals</span>
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-4 gap-2 rounded-md border border-zinc-200 bg-white p-2.5 text-center text-xs dark:border-zinc-800 dark:bg-zinc-950">
+                  <div>
+                    <p className="text-[10px] font-medium uppercase text-zinc-500 dark:text-zinc-400">
+                      Protein
+                    </p>
+                    <p className="font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
+                      {Math.round(rec.protein_g ?? 0)}g
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[10px] font-medium uppercase text-zinc-500 dark:text-zinc-400">
+                      Carbs
+                    </p>
+                    <p className="font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
+                      {Math.round(rec.carbs_g ?? 0)}g
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[10px] font-medium uppercase text-zinc-500 dark:text-zinc-400">
+                      Fat
+                    </p>
+                    <p className="font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
+                      {Math.round(rec.fat_g ?? 0)}g
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[10px] font-medium uppercase text-zinc-500 dark:text-zinc-400">
+                      Fiber
+                    </p>
+                    <p className="font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
+                      {Math.round(rec.fiber_g ?? 0)}g
+                    </p>
+                  </div>
+                </div>
+
+                {rec.estimated_months_to_goal !== null &&
+                  rec.estimated_months_to_goal !== undefined && (
+                    <p className="text-xs tabular-nums text-zinc-600 dark:text-zinc-400">
+                      Timeline to goal weight: ~{rec.estimated_months_to_goal.toFixed(1)} mo
+                      {etaDate ? ` · Est. ${etaDate}` : ''}
+                    </p>
+                  )}
+
+                {rec.warning && (
+                  <div
+                    role="status"
+                    className="flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200"
+                  >
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                    <span>{rec.warning}</span>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
         </div>
 
         {/* Visible Metrics Toggles */}

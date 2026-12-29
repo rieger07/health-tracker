@@ -6,12 +6,14 @@ from app.models.user import (
     UserBodyProfile,
     UserCarbSettings,
     UserGoal,
+    UserGoalPlan,
     UserShare,
 )
 
 __all__ = [
     "User",
     "UserGoal",
+    "UserGoalPlan",
     "UserShare",
     "UserCarbSettings",
     "UserBodyProfile",
