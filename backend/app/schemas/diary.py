@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.schemas.goals import UserGoalOut
 
-MealSlot = Literal["breakfast", "lunch", "dinner", "snack"]
+MealSlot = Literal["breakfast", "lunch", "dinner", "snack", "supplement"]
 UnitType = Literal["g", "oz", "lb", "portion", "serving", "package"]
 
 
@@ -79,6 +79,7 @@ class DailyMealsOut(BaseModel):
     lunch: list[FoodLogEntry]
     dinner: list[FoodLogEntry]
     snack: list[FoodLogEntry]
+    supplement: list[FoodLogEntry]
 
 
 class DailyMicronutrientOut(BaseModel):

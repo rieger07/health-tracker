@@ -44,7 +44,7 @@ from app.services.recipes import (
     resolve_food_unit,
 )
 
-MEAL_SLOTS = ("breakfast", "lunch", "dinner", "snack")
+MEAL_SLOTS = ("breakfast", "lunch", "dinner", "snack", "supplement")
 
 
 def _get_goal_for_date(db: Session, user_id: int, target_date: date) -> UserGoal:

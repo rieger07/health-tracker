@@ -12,6 +12,8 @@ import {
   Loader2,
   Moon,
   Pencil,
+  Pill,
+  Pin,
   Plus,
   Sparkles,
   Sun,
@@ -23,9 +25,13 @@ import {
   copyDiaryDay,
   createFoodLog,
   deleteFoodLog,
+  deleteSupplementStackItem,
   fetchDailyDiary,
   fetchFood,
+  fetchSupplementStack,
+  logSupplementStack,
   updateFoodLog,
+  upsertSupplementStackItem,
 } from '../api/client';
 import type {
   DailyDiaryOut,
@@ -33,6 +39,7 @@ import type {
   FoodLogEntry,
   FoodLogUpdateInput,
   MealSlot,
+  SupplementStackItem,
 } from '../api/types';
 import { BalanceSuggestionsModal } from '../components/BalanceSuggestionsModal';
 import { FoodPickerModal } from '../components/FoodPickerModal';
@@ -63,7 +70,9 @@ const MEAL_SECTIONS: MealMeta[] = [
   { slot: 'snack', label: 'Snacks', icon: Cookie },
 ];
 
-const ALL_SLOTS: MealSlot[] = ['breakfast', 'lunch', 'dinner', 'snack'];
+const SUPPLEMENT_META: MealMeta = { slot: 'supplement', label: 'Supplements', icon: Pill };
+const SLOT_OPTIONS: MealMeta[] = [...MEAL_SECTIONS, SUPPLEMENT_META];
+const ALL_SLOTS: MealSlot[] = ['breakfast', 'lunch', 'dinner', 'snack', 'supplement'];
 
 function formatMacro(value: number): string {
   return value >= 100 ? Math.round(value).toString() : value.toFixed(1).replace(/\.0$/, '');
@@ -226,7 +235,7 @@ function EditEntryModal({ entry, onClose, onSave }: EditEntryModalProps) {
               onChange={(e) => setMealSlot(e.target.value as MealSlot)}
               className="w-full rounded-md border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/20 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100 dark:focus:border-emerald-500"
             >
-              {MEAL_SECTIONS.map((m) => (
+              {SLOT_OPTIONS.map((m) => (
                 <option key={m.slot} value={m.slot}>
                   {m.label}
                 </option>
@@ -424,7 +433,7 @@ function CopyYesterdayModal({
           )}
 
           <div className="grid grid-cols-2 gap-2">
-            {MEAL_SECTIONS.map(({ slot, label, icon: Icon }) => {
+            {SLOT_OPTIONS.map(({ slot, label, icon: Icon }) => {
               const active = selectedSlots.includes(slot);
               return (
                 <button
@@ -476,6 +485,9 @@ export function DiaryPage() {
 
   const [date, setDate] = useState<string>(today);
   const [pickerSlot, setPickerSlot] = useState<MealSlot | null>(null);
+  const [pickerMode, setPickerMode] = useState<'log' | 'stack'>('log');
+  const [stackOpen, setStackOpen] = useState(false);
+  const [pinningFoodId, setPinningFoodId] = useState<number | null>(null);
   const [editingEntry, setEditingEntry] = useState<FoodLogEntry | null>(null);
   const [copyModalOpen, setCopyModalOpen] = useState(false);
   const [balanceOpen, setBalanceOpen] = useState(false);
@@ -495,12 +507,52 @@ export function DiaryPage() {
     queryFn: () => fetchDailyDiary(date),
   });
 
+  const supplementStackQuery = useQuery<SupplementStackItem[]>({
+    queryKey: ['supplement-stack'],
+    queryFn: fetchSupplementStack,
+  });
+
   const invalidateDiaryAndSummary = async () => {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ['diary', date] }),
       queryClient.invalidateQueries({ queryKey: ['logs-summary'] }),
+      queryClient.invalidateQueries({ queryKey: ['nutrition-stats'] }),
     ]);
   };
+
+  const logStackMutation = useMutation({
+    mutationFn: () => logSupplementStack({ log_date: date, skip_already_logged: true }),
+    onSuccess: async (res) => {
+      await invalidateDiaryAndSummary();
+      if (res.logged_count === 0) {
+        setStatusNotice({ kind: 'success', text: 'Daily stack already logged today.' });
+      } else {
+        const noun = res.logged_count === 1 ? 'supplement' : 'supplements';
+        const suffix = res.skipped_count > 0 ? ` (${res.skipped_count} already logged)` : '';
+        setStatusNotice({
+          kind: 'success',
+          text: `Logged ${res.logged_count} ${noun}${suffix}.`,
+        });
+      }
+    },
+    onError: (err) => {
+      setStatusNotice({ kind: 'error', text: getErrorMessage(err, 'Failed to log daily stack.') });
+    },
+  });
+
+  const removeStackItemMutation = useMutation({
+    mutationFn: deleteSupplementStackItem,
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: ['supplement-stack'] });
+      setStatusNotice({ kind: 'success', text: 'Removed from daily stack.' });
+    },
+    onError: (err) => {
+      setStatusNotice({
+        kind: 'error',
+        text: getErrorMessage(err, 'Failed to update daily stack.'),
+      });
+    },
+  });
 
   const createMutation = useMutation({
     mutationFn: createFoodLog,
@@ -539,6 +591,7 @@ export function DiaryPage() {
           lunch: previous.meals.lunch.filter((e) => e.id !== logId),
           dinner: previous.meals.dinner.filter((e) => e.id !== logId),
           snack: previous.meals.snack.filter((e) => e.id !== logId),
+          supplement: (previous.meals.supplement ?? []).filter((e) => e.id !== logId),
         };
 
         if (removed) {
@@ -585,7 +638,22 @@ export function DiaryPage() {
     },
   });
 
-  const handleAddFood = async (selection: FoodPickerSelection) => {
+  const handlePickerSelect = async (selection: FoodPickerSelection) => {
+    if (pickerMode === 'stack') {
+      await upsertSupplementStackItem({
+        food_id: selection.food.id,
+        quantity: selection.quantity,
+        unit_type: selection.unit_type,
+        portion_id: selection.portion_id,
+      });
+      await queryClient.invalidateQueries({ queryKey: ['supplement-stack'] });
+      setPickerSlot(null);
+      setPickerMode('log');
+      setStackOpen(true);
+      setStatusNotice({ kind: 'success', text: `Pinned ${selection.food.name} to Daily Stack.` });
+      return;
+    }
+
     if (!pickerSlot) return;
     await createMutation.mutateAsync({
       log_date: date,
@@ -597,6 +665,47 @@ export function DiaryPage() {
     });
     setPickerSlot(null);
     setStatusNotice({ kind: 'success', text: `Added ${selection.food.name}.` });
+  };
+
+  const handleTogglePinSupplement = async (entry: FoodLogEntry, existing?: SupplementStackItem) => {
+    if (entry.food_id === null || pinningFoodId !== null) return;
+    setPinningFoodId(entry.food_id);
+    try {
+      if (existing) {
+        await deleteSupplementStackItem(existing.id);
+        await queryClient.invalidateQueries({ queryKey: ['supplement-stack'] });
+        setStatusNotice({
+          kind: 'success',
+          text: `Unpinned ${entry.food_name_snapshot} from Daily Stack.`,
+        });
+      } else {
+        const food = await queryClient.fetchQuery({
+          queryKey: ['food-detail', entry.food_id],
+          queryFn: () => fetchFood(entry.food_id!),
+          staleTime: 60_000,
+        });
+        const unitOptions = unitOptionsForFood(food);
+        const inferred = inferUnitOptionFromLabel(unitOptions, food, entry.unit_label);
+        await upsertSupplementStackItem({
+          food_id: entry.food_id,
+          quantity: entry.quantity,
+          unit_type: inferred?.unit_type ?? 'serving',
+          portion_id: inferred?.portion_id ?? null,
+        });
+        await queryClient.invalidateQueries({ queryKey: ['supplement-stack'] });
+        setStatusNotice({
+          kind: 'success',
+          text: `Pinned ${entry.food_name_snapshot} to Daily Stack.`,
+        });
+      }
+    } catch (err) {
+      setStatusNotice({
+        kind: 'error',
+        text: getErrorMessage(err, 'Could not update Daily Stack.'),
+      });
+    } finally {
+      setPinningFoodId(null);
+    }
   };
 
   const handleCopyYesterday = async (mealSlots?: MealSlot[]) => {
@@ -624,7 +733,40 @@ export function DiaryPage() {
 
   const diary = diaryQuery.data;
   const yesterday = shiftIsoDate(date, -1);
-  const pickerLabel = MEAL_SECTIONS.find((m) => m.slot === pickerSlot)?.label ?? 'Diary';
+  const stackItems = supplementStackQuery.data ?? [];
+  const stackByFoodId = useMemo(() => {
+    const map = new Map<number, SupplementStackItem>();
+    for (const item of stackItems) {
+      map.set(item.food_id, item);
+    }
+    return map;
+  }, [stackItems]);
+  const supplementEntries = diary?.meals.supplement ?? [];
+  const loggedSupplementFoodIds = useMemo(() => {
+    const ids = new Set<number>();
+    for (const entry of supplementEntries) {
+      if (entry.food_id !== null) ids.add(entry.food_id);
+    }
+    return ids;
+  }, [supplementEntries]);
+  const unloggedStackCount = stackItems.filter(
+    (item) => !loggedSupplementFoodIds.has(item.food_id),
+  ).length;
+  const supplementCalories = supplementEntries.reduce((sum, e) => sum + e.calories_kcal, 0);
+  const pickerLabel =
+    SLOT_OPTIONS.find((m) => m.slot === pickerSlot)?.label ?? 'Diary';
+  const pickerTitle =
+    pickerMode === 'stack'
+      ? 'Add to Daily Stack'
+      : pickerSlot === 'supplement'
+        ? 'Add Supplement'
+        : `Add to ${pickerLabel}`;
+  const pickerSubmitLabel =
+    pickerMode === 'stack'
+      ? 'Save to Daily Stack'
+      : pickerSlot === 'supplement'
+        ? 'Add to Supplements'
+        : `Add to ${pickerLabel}`;
   const defaultMealSlot: MealSlot = useMemo(() => {
     if (!diary) return 'snack';
     const order: MealSlot[] = ['lunch', 'dinner', 'snack', 'breakfast'];
@@ -829,7 +971,10 @@ export function DiaryPage() {
 
                     <button
                       type="button"
-                      onClick={() => setPickerSlot(slot)}
+                      onClick={() => {
+                        setPickerMode('log');
+                        setPickerSlot(slot);
+                      }}
                       className="inline-flex shrink-0 items-center gap-1 rounded-md border border-emerald-600/30 bg-emerald-50 px-2.5 py-1.5 text-xs font-medium text-emerald-800 transition-colors hover:bg-emerald-100 dark:border-emerald-500/30 dark:bg-emerald-950/60 dark:text-emerald-300 dark:hover:bg-emerald-950"
                     >
                       <Plus className="h-3.5 w-3.5" />
@@ -928,6 +1073,290 @@ export function DiaryPage() {
                 </section>
               );
             })}
+
+            {/* Supplements Section */}
+            {supplementEntries.length === 0 && stackItems.length === 0 ? (
+              <section className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-zinc-200 bg-white px-4 py-3 dark:border-zinc-800 dark:bg-zinc-900">
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-zinc-200 bg-zinc-50 text-zinc-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-400">
+                    <Pill className="h-4 w-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                      Supplements
+                    </h3>
+                    <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                      Track daily vitamins &amp; minerals
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPickerMode('log');
+                    setPickerSlot('supplement');
+                  }}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-emerald-600/30 bg-emerald-50 px-2.5 py-1.5 text-xs font-medium text-emerald-800 transition-colors hover:bg-emerald-100 dark:border-emerald-500/30 dark:bg-emerald-950/60 dark:text-emerald-300 dark:hover:bg-emerald-950"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>Add Supplement</span>
+                </button>
+              </section>
+            ) : (
+              <section className="overflow-hidden rounded-lg border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-900">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 bg-zinc-50/70 px-4 py-3 dark:border-zinc-800 dark:bg-zinc-950/40">
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-zinc-200 bg-white text-zinc-600 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300">
+                      <Pill className="h-4 w-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                        Supplements
+                      </h3>
+                      <p className="tabular-nums text-[11px] text-zinc-500 dark:text-zinc-400">
+                        {supplementEntries.length} logged
+                        {supplementCalories > 0 && (
+                          <span> · {Math.round(supplementCalories).toLocaleString()} kcal</span>
+                        )}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {stackItems.length > 0 &&
+                      (unloggedStackCount > 0 ? (
+                        <button
+                          type="button"
+                          disabled={logStackMutation.isPending}
+                          onClick={() => logStackMutation.mutate()}
+                          className="inline-flex shrink-0 items-center gap-1 rounded-md bg-emerald-600 px-2.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-60"
+                        >
+                          {logStackMutation.isPending ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Check className="h-3.5 w-3.5" />
+                          )}
+                          <span>Log Daily Stack ({unloggedStackCount})</span>
+                        </button>
+                      ) : (
+                        <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-1 text-[11px] font-medium text-emerald-700 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300">
+                          <Check className="h-3 w-3" />
+                          <span>Stack Logged</span>
+                        </span>
+                      ))}
+
+                    <button
+                      type="button"
+                      onClick={() => setStackOpen((prev) => !prev)}
+                      aria-expanded={stackOpen}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-md border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 transition-colors hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                    >
+                      <Pin className="h-3 w-3" />
+                      <span>Daily Stack ({stackItems.length})</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPickerMode('log');
+                        setPickerSlot('supplement');
+                      }}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-md border border-emerald-600/30 bg-emerald-50 px-2.5 py-1.5 text-xs font-medium text-emerald-800 transition-colors hover:bg-emerald-100 dark:border-emerald-500/30 dark:bg-emerald-950/60 dark:text-emerald-300 dark:hover:bg-emerald-950"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      <span>Add</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Collapsible Daily Stack Panel */}
+                {stackOpen && (
+                  <div className="border-b border-zinc-200 bg-zinc-50/50 px-4 py-3 dark:border-zinc-800 dark:bg-zinc-950/50">
+                    <div className="mb-2 flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-zinc-600 dark:text-zinc-400">
+                        Pinned daily stack items
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPickerMode('stack');
+                          setPickerSlot('supplement');
+                        }}
+                        className="inline-flex items-center gap-1 rounded-md border border-zinc-300 bg-white px-2 py-1 text-[11px] font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                      >
+                        <Plus className="h-3 w-3" />
+                        <span>Add to Stack</span>
+                      </button>
+                    </div>
+
+                    {stackItems.length === 0 ? (
+                      <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                        Pin supplements you take daily for one-tap logging.
+                      </p>
+                    ) : (
+                      <ul className="space-y-1.5">
+                        {stackItems.map((item) => (
+                          <li
+                            key={item.id}
+                            className="flex items-center justify-between gap-2 rounded-md border border-zinc-200 bg-white px-2.5 py-2 dark:border-zinc-800 dark:bg-zinc-900"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <p className="truncate text-xs font-medium text-zinc-900 dark:text-zinc-100">
+                                {item.food_name}
+                              </p>
+                              <div className="mt-0.5 flex flex-wrap items-center gap-1">
+                                <span className="tabular-nums text-[11px] text-zinc-500 dark:text-zinc-400">
+                                  {item.unit_label}
+                                </span>
+                                {item.top_nutrients.map((nut) => (
+                                  <span
+                                    key={nut}
+                                    className="rounded border border-zinc-200 bg-zinc-50 px-1.5 py-px text-[10px] text-zinc-600 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-400"
+                                  >
+                                    {nut}
+                                  </span>
+                                ))}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={removeStackItemMutation.isPending}
+                              onClick={() => removeStackItemMutation.mutate(item.id)}
+                              aria-label={`Remove ${item.food_name} from daily stack`}
+                              className="rounded-md p-1 text-zinc-400 hover:bg-red-50 hover:text-red-600 disabled:opacity-50 dark:hover:bg-red-950/50 dark:hover:text-red-400"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
+
+                {/* Logged Supplement Entries */}
+                {supplementEntries.length === 0 ? (
+                  <div className="px-4 py-4 text-center text-xs text-zinc-400 dark:text-zinc-500">
+                    No supplements logged yet today.
+                  </div>
+                ) : (
+                  <ul className="divide-y divide-zinc-200 dark:divide-zinc-800">
+                    {supplementEntries.map((entry) => {
+                      const confirmingDelete = pendingDeleteId === entry.id;
+                      const pinnedItem =
+                        entry.food_id !== null ? stackByFoodId.get(entry.food_id) : undefined;
+                      const microCount = Object.keys(entry.micronutrients ?? {}).length;
+                      const isPinning = entry.food_id !== null && pinningFoodId === entry.food_id;
+
+                      return (
+                        <li
+                          key={entry.id}
+                          className="flex items-center justify-between gap-3 px-4 py-3 transition-colors hover:bg-zinc-50/70 dark:hover:bg-zinc-800/30"
+                        >
+                          {entry.image_url && (
+                            <FoodThumbnail
+                              imageUrl={entry.image_url}
+                              alt={entry.food_name_snapshot}
+                              size="sm"
+                            />
+                          )}
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-sm font-medium text-zinc-900 dark:text-zinc-100">
+                              {entry.food_name_snapshot}
+                            </p>
+                            <div className="flex flex-wrap items-center gap-1.5 text-xs text-zinc-500 dark:text-zinc-400">
+                              <span className="tabular-nums">{entry.unit_label}</span>
+                              {microCount > 0 && (
+                                <span className="tabular-nums rounded border border-emerald-200 bg-emerald-50 px-1.5 py-px text-[10px] font-medium text-emerald-700 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300">
+                                  {microCount} {microCount === 1 ? 'nutrient' : 'nutrients'}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex shrink-0 items-center gap-2">
+                            {entry.calories_kcal > 0 && (
+                              <span className="tabular-nums text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                                {Math.round(entry.calories_kcal).toLocaleString()}
+                              </span>
+                            )}
+
+                            {confirmingDelete ? (
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => deleteMutation.mutate(entry.id)}
+                                  className="rounded-md bg-red-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-red-700"
+                                >
+                                  Delete
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setPendingDeleteId(null)}
+                                  className="rounded-md border border-zinc-300 bg-white px-2 py-1 text-[11px] font-medium text-zinc-600 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="flex items-center gap-0.5">
+                                {entry.food_id !== null && (
+                                  <button
+                                    type="button"
+                                    disabled={isPinning}
+                                    onClick={() =>
+                                      void handleTogglePinSupplement(entry, pinnedItem)
+                                    }
+                                    title={
+                                      pinnedItem
+                                        ? 'Unpin from Daily Stack'
+                                        : 'Pin to Daily Stack'
+                                    }
+                                    aria-label={
+                                      pinnedItem
+                                        ? `Unpin ${entry.food_name_snapshot} from daily stack`
+                                        : `Pin ${entry.food_name_snapshot} to daily stack`
+                                    }
+                                    className={[
+                                      'rounded-md p-1.5 transition-colors disabled:opacity-50',
+                                      pinnedItem
+                                        ? 'text-emerald-600 hover:bg-emerald-50 dark:text-emerald-400 dark:hover:bg-emerald-950/50'
+                                        : 'text-zinc-400 hover:bg-zinc-100 hover:text-zinc-800 dark:hover:bg-zinc-800 dark:hover:text-zinc-100',
+                                    ].join(' ')}
+                                  >
+                                    {isPinning ? (
+                                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                    ) : (
+                                      <Pin className="h-3.5 w-3.5" />
+                                    )}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingEntry(entry)}
+                                  aria-label={`Edit ${entry.food_name_snapshot}`}
+                                  className="rounded-md p-1.5 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-800 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+                                >
+                                  <Pencil className="h-3.5 w-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setPendingDeleteId(entry.id)}
+                                  aria-label={`Delete ${entry.food_name_snapshot}`}
+                                  className="rounded-md p-1.5 text-zinc-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/50 dark:hover:text-red-400"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </section>
+            )}
           </div>
         </>
       )}
@@ -935,10 +1364,13 @@ export function DiaryPage() {
       {/* Food Picker Modal */}
       <FoodPickerModal
         isOpen={pickerSlot !== null}
-        onClose={() => setPickerSlot(null)}
-        title={`Add to ${pickerLabel}`}
-        submitLabel={`Add to ${pickerLabel}`}
-        onSelect={handleAddFood}
+        onClose={() => {
+          setPickerSlot(null);
+          setPickerMode('log');
+        }}
+        title={pickerTitle}
+        submitLabel={pickerSubmitLabel}
+        onSelect={handlePickerSelect}
       />
 
       {/* Edit Entry Modal */}

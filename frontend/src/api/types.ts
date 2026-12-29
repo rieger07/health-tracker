@@ -43,7 +43,7 @@ export type FoodSource =
 
 export type UnitType = 'g' | 'oz' | 'lb' | 'portion' | 'serving' | 'package';
 
-export type MealSlot = 'breakfast' | 'lunch' | 'dinner' | 'snack';
+export type MealSlot = 'breakfast' | 'lunch' | 'dinner' | 'snack' | 'supplement';
 
 export interface FoodPortion {
   id: number;
@@ -658,4 +658,37 @@ export interface BodyProfileUpdateInput {
   pace_kg_per_month?: number;
   macro_preset?: MacroPreset;
   auto_sync_goals?: boolean;
+}
+
+export interface SupplementStackItemInput {
+  food_id: number;
+  quantity?: number;
+  unit_type?: UnitType;
+  portion_id?: number | null;
+}
+
+export interface SupplementStackItem {
+  id: number;
+  food_id: number;
+  food_name: string;
+  brand: string | null;
+  image_url: string | null;
+  quantity: number;
+  unit_type: UnitType;
+  portion_id: number | null;
+  unit_label: string;
+  calories_kcal: number;
+  micronutrient_count: number;
+  top_nutrients: string[];
+}
+
+export interface SupplementStackLogInput {
+  log_date: string;
+  skip_already_logged?: boolean;
+}
+
+export interface SupplementStackLogResult {
+  logged_count: number;
+  skipped_count: number;
+  entries: FoodLogEntry[];
 }

@@ -52,6 +52,7 @@ const MEAL_SLOTS: Array<{ value: MealSlot; label: string }> = [
   { value: 'lunch', label: 'Lunch' },
   { value: 'dinner', label: 'Dinner' },
   { value: 'snack', label: 'Snack' },
+  { value: 'supplement', label: 'Supplements' },
 ];
 
 const EMPTY_DRAFT: LabelExtractionDraft = {

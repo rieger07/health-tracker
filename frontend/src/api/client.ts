@@ -28,6 +28,10 @@ import type {
   SharingListOut,
   ShareToggleOut,
   SuggestionFocus,
+  SupplementStackItem,
+  SupplementStackItemInput,
+  SupplementStackLogInput,
+  SupplementStackLogResult,
   UpdateProfileInput,
   UsdaImportStatus,
   User,
@@ -392,5 +396,32 @@ export function updateBodyProfile(input: BodyProfileUpdateInput): Promise<BodyPr
 export function applyRecommendedGoals(): Promise<UserGoals> {
   return apiFetch<UserGoals>('/api/profile/body/apply-goals', {
     method: 'POST',
+  });
+}
+
+// Supplements
+export function fetchSupplementStack(): Promise<SupplementStackItem[]> {
+  return apiFetch<SupplementStackItem[]>('/api/supplements/stack');
+}
+
+export function upsertSupplementStackItem(
+  input: SupplementStackItemInput,
+): Promise<SupplementStackItem> {
+  return apiFetch<SupplementStackItem>('/api/supplements/stack', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export function deleteSupplementStackItem(itemId: number): Promise<void> {
+  return apiFetch<void>(`/api/supplements/stack/${itemId}`, { method: 'DELETE' });
+}
+
+export function logSupplementStack(
+  input: SupplementStackLogInput,
+): Promise<SupplementStackLogResult> {
+  return apiFetch<SupplementStackLogResult>('/api/supplements/stack/log', {
+    method: 'POST',
+    body: JSON.stringify(input),
   });
 }

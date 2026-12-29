@@ -17,6 +17,83 @@ FOODS_FTS_DDL = (
     "USING fts5(food_id UNINDEXED, name, brand, category)"
 )
 
+_FOOD_LOGS_COLUMNS = (
+    "id, user_id, log_date, meal_slot, food_id, food_name_snapshot, "
+    "quantity, unit_label, resolved_grams, basis_factor, "
+    "calories_kcal, protein_g, carbs_g, fat_g, fiber_g, sugar_g, "
+    "added_sugar_g, saturated_fat_g, trans_fat_g, cholesterol_mg, "
+    "sodium_mg, micronutrients_json, created_at"
+)
+
+_FOOD_LOGS_NEW_DDL = """
+CREATE TABLE food_logs_new (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    log_date DATE NOT NULL,
+    meal_slot VARCHAR(16) NOT NULL,
+    food_id INTEGER,
+    food_name_snapshot VARCHAR(255) NOT NULL,
+    quantity FLOAT NOT NULL,
+    unit_label VARCHAR(128) NOT NULL,
+    resolved_grams FLOAT,
+    basis_factor FLOAT NOT NULL,
+    calories_kcal FLOAT NOT NULL,
+    protein_g FLOAT NOT NULL,
+    carbs_g FLOAT NOT NULL,
+    fat_g FLOAT NOT NULL,
+    fiber_g FLOAT,
+    sugar_g FLOAT,
+    added_sugar_g FLOAT,
+    saturated_fat_g FLOAT,
+    trans_fat_g FLOAT,
+    cholesterol_mg FLOAT,
+    sodium_mg FLOAT,
+    micronutrients_json TEXT NOT NULL DEFAULT '{}',
+    created_at DATETIME NOT NULL,
+    CONSTRAINT ck_food_logs_meal_slot CHECK (meal_slot IN ('breakfast', 'lunch', 'dinner', 'snack', 'supplement')),
+    FOREIGN KEY(user_id) REFERENCES users (id) ON DELETE CASCADE,
+    FOREIGN KEY(food_id) REFERENCES foods (id) ON DELETE SET NULL
+)
+"""
+
+
+def _ensure_food_logs_supplement_slot(active_engine: Engine) -> None:
+    raw_conn = active_engine.raw_connection()
+    orig_isolation = raw_conn.isolation_level
+    try:
+        cursor = raw_conn.cursor()
+        row = cursor.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='food_logs'"
+        ).fetchone()
+        if row is None or not row[0] or "'supplement'" in row[0]:
+            return
+
+        raw_conn.commit()
+        raw_conn.isolation_level = None
+        cursor.execute("PRAGMA foreign_keys=OFF")
+        try:
+            cursor.execute("BEGIN")
+            cursor.execute(_FOOD_LOGS_NEW_DDL)
+            cursor.execute(
+                f"INSERT INTO food_logs_new ({_FOOD_LOGS_COLUMNS}) "
+                f"SELECT {_FOOD_LOGS_COLUMNS} FROM food_logs"
+            )
+            cursor.execute("DROP TABLE food_logs")
+            cursor.execute("ALTER TABLE food_logs_new RENAME TO food_logs")
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS ix_food_logs_user_id_log_date "
+                "ON food_logs (user_id, log_date)"
+            )
+            cursor.execute("COMMIT")
+        except Exception:
+            cursor.execute("ROLLBACK")
+            raise
+        finally:
+            cursor.execute("PRAGMA foreign_keys=ON")
+    finally:
+        raw_conn.isolation_level = orig_isolation
+        raw_conn.close()
+
 
 class Base(DeclarativeBase):
     pass
@@ -65,6 +142,7 @@ def init_db(target_engine: Engine | None = None) -> None:
         settings.ensure_database_dir()
 
     Base.metadata.create_all(bind=active_engine)
+    _ensure_food_logs_supplement_slot(active_engine)
     with active_engine.begin() as conn:
         conn.execute(text(FOODS_FTS_DDL))
 

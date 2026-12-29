@@ -27,7 +27,7 @@ class FoodLog(Base):
     __tablename__ = "food_logs"
     __table_args__ = (
         CheckConstraint(
-            "meal_slot IN ('breakfast', 'lunch', 'dinner', 'snack')",
+            "meal_slot IN ('breakfast', 'lunch', 'dinner', 'snack', 'supplement')",
             name="ck_food_logs_meal_slot",
         ),
         Index("ix_food_logs_user_id_log_date", "user_id", "log_date"),
@@ -90,3 +90,48 @@ class WeightLog(Base):
     log_date: Mapped[date] = mapped_column(Date, nullable=False)
     weight_kg: Mapped[float] = mapped_column(Float, nullable=False)
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class UserSupplementStackItem(Base):
+    __tablename__ = "daily_supplement_stack"
+    __table_args__ = (
+        CheckConstraint(
+            "quantity > 0",
+            name="ck_daily_supplement_stack_qty_pos",
+        ),
+        CheckConstraint(
+            "unit_type IN ('g', 'oz', 'lb', 'portion', 'serving', 'package')",
+            name="ck_daily_supplement_stack_unit_type",
+        ),
+        UniqueConstraint(
+            "user_id",
+            "food_id",
+            name="uq_daily_supplement_stack_user_food",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    food_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("foods.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    quantity: Mapped[float] = mapped_column(Float, nullable=False, default=1.0)
+    unit_type: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="serving"
+    )
+    portion_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey("food_portions.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )

@@ -24,6 +24,7 @@ from app.routers import (
     recipes,
     scanner,
     sharing,
+    supplements,
     weight,
 )
 
@@ -71,6 +72,7 @@ for module_router in (
     recipes.router,
     logs.router,
     sharing.router,
+    supplements.router,
     weight.router,
 ):
     app.include_router(module_router, prefix="/api")
