@@ -79,9 +79,14 @@ function confidenceMeta(confidence: WeightPredictionConfidence): {
           'border-sky-200 bg-sky-50 text-sky-700 dark:border-sky-800/70 dark:bg-sky-950/60 dark:text-sky-300',
       };
     case 'low':
-    case 'insufficient':
       return {
         label: 'Early',
+        className:
+          'border-zinc-200 bg-zinc-100 text-zinc-600 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300',
+      };
+    case 'insufficient':
+      return {
+        label: 'Need more data',
         className:
           'border-zinc-200 bg-zinc-100 text-zinc-600 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300',
       };

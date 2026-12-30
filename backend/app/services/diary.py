@@ -43,7 +43,7 @@ from app.services.nutrients import (
     get_effective_daily_value,
     resolve_user_dri_context,
 )
-from app.services.profile import KCAL_PER_KG, compute_body_metrics
+from app.services.profile import KCAL_PER_KG, KG_TO_LB, compute_body_metrics
 from app.services.recipes import (
     OPTIONAL_MACROS,
     REQUIRED_MACROS,
@@ -987,36 +987,39 @@ def _compute_weight_prediction(
     start_trend = moving_avg_points[0].avg_weight_kg
     current_trend = moving_avg_points[-1].avg_weight_kg
 
-    # Gather logged daily calories in [first_date, last_date], counting fasting days as 0 kcal when unlogged.
+    # Gather logged daily calories in [first_date, calorie_end_date], excluding today's incomplete logs
+    # and counting fasting days as 0 kcal when unlogged.
+    calorie_end_date = min(last_date, date.today() - timedelta(days=1))
     daily_kcal: dict[date, float] = {}
-    food_logs = db.scalars(
-        select(FoodLog).where(
-            FoodLog.user_id == user.id,
-            FoodLog.log_date >= first_date,
-            FoodLog.log_date <= last_date,
-        )
-    ).all()
-    for log in food_logs:
-        daily_kcal[log.log_date] = daily_kcal.get(log.log_date, 0.0) + float(
-            log.calories_kcal or 0.0
-        )
-
-    fasting_dates = {
-        d
-        for d in db.scalars(
-            select(FastingSession.fast_date).where(
-                FastingSession.user_id == user.id,
-                FastingSession.is_fasting_day.is_(True),
-                FastingSession.fast_date.is_not(None),
-                FastingSession.fast_date >= first_date,
-                FastingSession.fast_date <= last_date,
+    if first_date <= calorie_end_date:
+        food_logs = db.scalars(
+            select(FoodLog).where(
+                FoodLog.user_id == user.id,
+                FoodLog.log_date >= first_date,
+                FoodLog.log_date <= calorie_end_date,
             )
         ).all()
-        if d is not None
-    }
-    for fd in fasting_dates:
-        if fd not in daily_kcal:
-            daily_kcal[fd] = 0.0
+        for log in food_logs:
+            daily_kcal[log.log_date] = daily_kcal.get(log.log_date, 0.0) + float(
+                log.calories_kcal or 0.0
+            )
+
+        fasting_dates = {
+            d
+            for d in db.scalars(
+                select(FastingSession.fast_date).where(
+                    FastingSession.user_id == user.id,
+                    FastingSession.is_fasting_day.is_(True),
+                    FastingSession.fast_date.is_not(None),
+                    FastingSession.fast_date >= first_date,
+                    FastingSession.fast_date <= calorie_end_date,
+                )
+            ).all()
+            if d is not None
+        }
+        for fd in fasting_dates:
+            if fd not in daily_kcal:
+                daily_kcal[fd] = 0.0
 
     calorie_logged_days = len(daily_kcal)
     avg_daily_intake_kcal = (
@@ -1112,68 +1115,80 @@ def _compute_weight_prediction(
             f"{direction_word} formula TDEE."
         )
 
+    def _fmt_rate(kg_per_wk: float) -> str:
+        if user.unit_system == "imperial":
+            return f"{kg_per_wk * KG_TO_LB:+.1f} lb/wk"
+        return f"{kg_per_wk:+.2f} kg/wk"
+
     if actual_rate_kg_per_week is None:
         behavior_status = "insufficient_data"
-        behavior_summary = (
-            "Log at least 2 weigh-ins spanning 3+ days to unlock trend and pace predictions."
-        )
+        if n < 2:
+            behavior_summary = (
+                f"{n} weigh-in logged. Log at least 1 more weigh-in spanning 3+ days to unlock trend predictions."
+            )
+        else:
+            days_needed = 3 - span_days
+            behavior_summary = (
+                f"{n} weigh-ins logged across a {span_days}-day span. "
+                f"Log a weigh-in in {days_needed} more {'day' if days_needed == 1 else 'days'} to unlock trend predictions."
+            )
     elif reference_rate is None:
         behavior_status = "on_track"
         behavior_summary = (
-            f"Observed trend is {actual_rate_kg_per_week:+.2f} kg/week across {span_days} days.{variance_note}"
+            f"Observed trend is {_fmt_rate(actual_rate_kg_per_week)} across {span_days} days.{variance_note}"
         )
     elif reference_rate < -0.05 or goal_type == "lose":
         if actual_rate_kg_per_week > 0.10:
             behavior_status = "opposite"
             behavior_summary = (
-                f"Weight is trending up ({actual_rate_kg_per_week:+.2f} kg/wk) against a loss target.{variance_note}"
+                f"Weight is trending up ({_fmt_rate(actual_rate_kg_per_week)}) against a loss target.{variance_note}"
             )
         elif actual_rate_kg_per_week < reference_rate - tol:
             behavior_status = "ahead"
             behavior_summary = (
-                f"Losing faster than predicted ({actual_rate_kg_per_week:+.2f} vs {reference_rate:+.2f} kg/wk).{variance_note}"
+                f"Losing faster than predicted ({_fmt_rate(actual_rate_kg_per_week)} vs {_fmt_rate(reference_rate)}).{variance_note}"
             )
         elif actual_rate_kg_per_week > reference_rate + tol:
             behavior_status = "slower"
             behavior_summary = (
-                f"Losing slower than predicted ({actual_rate_kg_per_week:+.2f} vs {reference_rate:+.2f} kg/wk).{variance_note}"
+                f"Losing slower than predicted ({_fmt_rate(actual_rate_kg_per_week)} vs {_fmt_rate(reference_rate)}).{variance_note}"
             )
         else:
             behavior_status = "on_track"
             behavior_summary = (
-                f"Tracking right on pace ({actual_rate_kg_per_week:+.2f} vs {reference_rate:+.2f} kg/wk).{variance_note}"
+                f"Tracking right on pace ({_fmt_rate(actual_rate_kg_per_week)} vs {_fmt_rate(reference_rate)}).{variance_note}"
             )
     elif reference_rate > 0.05 or goal_type == "gain":
         if actual_rate_kg_per_week < -0.10:
             behavior_status = "opposite"
             behavior_summary = (
-                f"Weight is trending down ({actual_rate_kg_per_week:+.2f} kg/wk) against a gain target.{variance_note}"
+                f"Weight is trending down ({_fmt_rate(actual_rate_kg_per_week)}) against a gain target.{variance_note}"
             )
         elif actual_rate_kg_per_week > reference_rate + tol:
             behavior_status = "ahead"
             behavior_summary = (
-                f"Gaining faster than predicted ({actual_rate_kg_per_week:+.2f} vs {reference_rate:+.2f} kg/wk).{variance_note}"
+                f"Gaining faster than predicted ({_fmt_rate(actual_rate_kg_per_week)} vs {_fmt_rate(reference_rate)}).{variance_note}"
             )
         elif actual_rate_kg_per_week < reference_rate - tol:
             behavior_status = "slower"
             behavior_summary = (
-                f"Gaining slower than predicted ({actual_rate_kg_per_week:+.2f} vs {reference_rate:+.2f} kg/wk).{variance_note}"
+                f"Gaining slower than predicted ({_fmt_rate(actual_rate_kg_per_week)} vs {_fmt_rate(reference_rate)}).{variance_note}"
             )
         else:
             behavior_status = "on_track"
             behavior_summary = (
-                f"Tracking right on pace ({actual_rate_kg_per_week:+.2f} vs {reference_rate:+.2f} kg/wk).{variance_note}"
+                f"Tracking right on pace ({_fmt_rate(actual_rate_kg_per_week)} vs {_fmt_rate(reference_rate)}).{variance_note}"
             )
     else:
         if abs(actual_rate_kg_per_week - reference_rate) <= tol:
             behavior_status = "on_track"
             behavior_summary = (
-                f"Weight is steady ({actual_rate_kg_per_week:+.2f} kg/wk) near maintenance.{variance_note}"
+                f"Weight is steady ({_fmt_rate(actual_rate_kg_per_week)}) near maintenance.{variance_note}"
             )
         else:
             behavior_status = "opposite"
             behavior_summary = (
-                f"Weight is drifting ({actual_rate_kg_per_week:+.2f} kg/wk) away from maintenance.{variance_note}"
+                f"Weight is drifting ({_fmt_rate(actual_rate_kg_per_week)}) away from maintenance.{variance_note}"
             )
 
     # Goal ETA dates

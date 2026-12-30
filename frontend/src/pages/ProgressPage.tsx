@@ -865,7 +865,7 @@ export function ProgressPage() {
                     />
                   )}
                   <Line
-                    type="monotone"
+                    type="linear"
                     dataKey="predicted"
                     stroke="#38bdf8"
                     strokeWidth={2}
@@ -875,31 +875,31 @@ export function ProgressPage() {
                     isAnimationActive={false}
                   />
                   {showForecast && (
-                    <>
-                      <Line
-                        type="monotone"
-                        dataKey="projectedActual"
-                        stroke="#10b981"
-                        strokeWidth={2}
-                        strokeDasharray="2 4"
-                        dot={false}
-                        connectNulls
-                        isAnimationActive={false}
-                      />
-                      <Line
-                        type="monotone"
-                        dataKey="projectedPlanned"
-                        stroke="#38bdf8"
-                        strokeWidth={2}
-                        strokeDasharray="2 4"
-                        dot={false}
-                        connectNulls
-                        isAnimationActive={false}
-                      />
-                    </>
+                    <Line
+                      type="linear"
+                      dataKey="projectedActual"
+                      stroke="#10b981"
+                      strokeWidth={2}
+                      strokeDasharray="2 4"
+                      dot={false}
+                      connectNulls
+                      isAnimationActive={false}
+                    />
+                  )}
+                  {showForecast && (
+                    <Line
+                      type="linear"
+                      dataKey="projectedPlanned"
+                      stroke="#38bdf8"
+                      strokeWidth={2}
+                      strokeDasharray="2 4"
+                      dot={false}
+                      connectNulls
+                      isAnimationActive={false}
+                    />
                   )}
                   <Line
-                    type="monotone"
+                    type="linear"
                     dataKey="avg7d"
                     stroke="#10b981"
                     strokeWidth={2.5}

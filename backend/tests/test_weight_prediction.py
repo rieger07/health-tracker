@@ -289,3 +289,70 @@ def test_weight_prediction_counts_fasting_day_as_zero_kcal(
     pred = client.get("/api/weight?days=90").json()["prediction"]
     assert pred["calorie_logged_days"] == 4
     assert pred["avg_daily_intake_kcal"] == pytest.approx(1500.0)
+
+
+def test_weight_prediction_excludes_today_partial_log_and_formats_units(
+    auth_client, db_session: Session
+) -> None:
+    client = auth_client()
+    today = date.today()
+    full_day = _setup_profile_and_food(client, db_session, kcal_per_serving=2000.0)
+    breakfast = Food(
+        owner_user_id=None,
+        source="custom",
+        name="Partial Breakfast",
+        basis_unit="serving",
+        basis_amount=1.0,
+        calories_kcal=300.0,
+        protein_g=20.0,
+        carbs_g=30.0,
+        fat_g=10.0,
+    )
+    db_session.add(breakfast)
+    db_session.commit()
+    db_session.refresh(breakfast)
+
+    # 5 days of weigh-ins ending today; 4 completed days of 2000 kcal + partial 300 kcal today
+    _seed_series(client, full_day, days=5, start_kg=82.0, slope_kg_per_day=-0.06, skip_food_days={4})
+    assert (
+        client.post(
+            "/api/logs",
+            json={
+                "log_date": today.isoformat(),
+                "meal_slot": "breakfast",
+                "food_id": breakfast.id,
+                "quantity": 1,
+                "unit_type": "serving",
+            },
+        ).status_code
+        == 201
+    )
+
+    # Default unit_system is imperial -> lb/wk in behavior_summary; today's 300 kcal excluded!
+    pred_imp = client.get("/api/weight?days=90").json()["prediction"]
+    assert pred_imp["calorie_logged_days"] == 4
+    assert pred_imp["avg_daily_intake_kcal"] == pytest.approx(2000.0)
+    assert "lb/wk" in pred_imp["behavior_summary"]
+    assert "kg/wk" not in pred_imp["behavior_summary"]
+
+    # Switch to metric -> kg/wk in behavior_summary
+    assert client.patch("/api/auth/me", json={"unit_system": "metric"}).status_code == 200
+    pred_met = client.get("/api/weight?days=90").json()["prediction"]
+    assert "kg/wk" in pred_met["behavior_summary"]
+    assert "lb/wk" not in pred_met["behavior_summary"]
+
+
+def test_weight_prediction_insufficient_span_message(auth_client) -> None:
+    client = auth_client()
+    today = date.today()
+    for offset, w in ((2, 80.5), (1, 80.2), (0, 80.0)):
+        d = (today - timedelta(days=offset)).isoformat()
+        assert client.post("/api/weight", json={"log_date": d, "weight_kg": w}).status_code == 200
+
+    pred = client.get("/api/weight?days=90").json()["prediction"]
+    assert pred["confidence"] == "insufficient"
+    assert pred["behavior_status"] == "insufficient_data"
+    assert (
+        pred["behavior_summary"]
+        == "3 weigh-ins logged across a 2-day span. Log a weigh-in in 1 more day to unlock trend predictions."
+    )
