@@ -18,6 +18,9 @@ import type {
   FoodCreateInput,
   FoodDetail,
   FoodImageOut,
+  FoodLibraryOut,
+  FoodLibraryScope,
+  FoodLibrarySort,
   FoodLogCreateInput,
   FoodLogEntry,
   FoodLogUpdateInput,
@@ -196,6 +199,18 @@ export interface FoodSearchParams {
 
 export function searchFoods(params: FoodSearchParams = {}): Promise<FoodSummary[]> {
   return apiFetch<FoodSummary[]>(`/api/foods/search${buildQuery({ ...params })}`);
+}
+
+export interface FoodLibraryParams {
+  scope?: FoodLibraryScope;
+  q?: string;
+  sort?: FoodLibrarySort;
+  limit?: number;
+  offset?: number;
+}
+
+export function fetchFoodLibrary(params: FoodLibraryParams = {}): Promise<FoodLibraryOut> {
+  return apiFetch<FoodLibraryOut>(`/api/foods/library${buildQuery({ ...params })}`);
 }
 
 export function fetchFood(foodId: number): Promise<FoodDetail> {

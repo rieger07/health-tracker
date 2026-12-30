@@ -86,6 +86,8 @@ export interface FoodSummary {
   fiber_g: number | null;
   sugar_g: number | null;
   sodium_mg: number | null;
+  created_at?: string | null;
+  updated_at?: string | null;
 }
 
 export interface FoodDetail extends FoodSummary {
@@ -97,6 +99,23 @@ export interface FoodDetail extends FoodSummary {
   portions: FoodPortion[];
   micronutrients: NutrientAmount[];
   recipe_id?: number | null;
+}
+
+export type FoodLibraryScope = 'all' | 'mine' | 'shared' | 'scanned';
+
+export type FoodLibrarySort = 'updated' | 'created' | 'name';
+
+export interface FoodLibraryCounts {
+  all: number;
+  mine: number;
+  shared: number;
+  scanned: number;
+}
+
+export interface FoodLibraryOut {
+  items: FoodSummary[];
+  total: number;
+  counts: FoodLibraryCounts;
 }
 
 export interface FoodCreateInput {

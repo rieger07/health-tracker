@@ -20,6 +20,7 @@ import {
   deleteFoodImage,
   extractLabelImage,
   fetchFood,
+  fetchFoodLibrary,
   fetchGoals,
   lookupBarcode,
   uploadFoodImage,
@@ -31,6 +32,7 @@ import type {
   MealSlot,
 } from '../api/types';
 import { BarcodeCamera } from '../components/BarcodeCamera';
+import { FoodLibraryPanel } from '../components/FoodLibraryPanel';
 import { FractionInput } from '../components/FractionInput';
 import { ImageUploadControl } from '../components/ImageUploadControl';
 import { LabelCameraModal } from '../components/LabelCameraModal';
@@ -140,11 +142,15 @@ export function ScannerPage() {
   const queryClient = useQueryClient();
   const [searchParams] = useSearchParams();
   const foodIdParam = searchParams.get('foodId');
+  const tabParam = searchParams.get('tab');
 
   const barcodeUploadInputRef = useRef<HTMLInputElement | null>(null);
   const labelUploadInputRef = useRef<HTMLInputElement | null>(null);
   const labelTargetFoodRef = useRef<FoodDetail | null>(null);
 
+  const [activeTab, setActiveTab] = useState<'scan' | 'library'>(() =>
+    tabParam === 'library' && !foodIdParam ? 'library' : 'scan',
+  );
   const [cameraOpen, setCameraOpen] = useState(false);
   const [labelCameraOpen, setLabelCameraOpen] = useState(false);
   const [barcodeInput, setBarcodeInput] = useState('');
@@ -178,6 +184,13 @@ export function ScannerPage() {
   const carbGoals = goalsQuery.data;
   const isNetCarbsMode = carbGoals?.carb_mode === 'net';
 
+  const libraryCountQuery = useQuery({
+    queryKey: ['food-library', 'count'],
+    queryFn: () => fetchFoodLibrary({ scope: 'all', limit: 1 }),
+    staleTime: 30_000,
+  });
+  const libraryCount = libraryCountQuery.data?.counts.all ?? null;
+
   useEffect(() => {
     if (!foodIdParam) return;
     const parsedFoodId = Number(foodIdParam);
@@ -187,6 +200,7 @@ export function ScannerPage() {
     }
 
     let cancelled = false;
+    setActiveTab('scan');
     setLoadingFoodParam(true);
     setLookupError(null);
     setLookupResult(null);
@@ -397,10 +411,57 @@ export function ScannerPage() {
     setLogError(null);
     setLogSuccess(null);
     void Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['food-library'] }),
       queryClient.invalidateQueries({ queryKey: ['food-search'] }),
       queryClient.invalidateQueries({ queryKey: ['foods'] }),
       queryClient.invalidateQueries({ queryKey: ['food-detail', savedFood.id] }),
     ]);
+  };
+
+  const handleInspectLibraryFood = async (foodId: number) => {
+    setCameraOpen(false);
+    setLabelCameraOpen(false);
+    setActiveTab('scan');
+    setLoadingFoodParam(true);
+    setLookupError(null);
+    setLookupResult(null);
+    setReviewDraft(null);
+    setReviewTargetFood(null);
+    setLogError(null);
+    setLogSuccess(null);
+
+    try {
+      const food = await fetchFood(foodId);
+      setActiveFood(food);
+      setBarcodeInput(food.barcode ?? '');
+      setQuantity(1);
+    } catch (err) {
+      setLookupError(getErrorMessage(err, 'Failed to load food details.'));
+    } finally {
+      setLoadingFoodParam(false);
+    }
+  };
+
+  const handleEditLibraryFood = async (foodId: number) => {
+    setCameraOpen(false);
+    setLabelCameraOpen(false);
+    setActiveTab('scan');
+    setLoadingFoodParam(true);
+    setLookupError(null);
+    setLookupResult(null);
+    setLogError(null);
+    setLogSuccess(null);
+
+    try {
+      const food = await fetchFood(foodId);
+      setActiveFood(food);
+      setBarcodeInput(food.barcode ?? '');
+      openReviewForm(foodToPerServingDraft(food), food);
+    } catch (err) {
+      setLookupError(getErrorMessage(err, 'Failed to load food details.'));
+    } finally {
+      setLoadingFoodParam(false);
+    }
   };
 
   const handleLogToDiary = async () => {
@@ -436,6 +497,7 @@ export function ScannerPage() {
   const invalidateFoodImageQueries = useCallback(
     (foodId: number) =>
       Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['food-library'] }),
         queryClient.invalidateQueries({ queryKey: ['food-search'] }),
         queryClient.invalidateQueries({ queryKey: ['foods'] }),
         queryClient.invalidateQueries({ queryKey: ['food-detail', foodId] }),
@@ -486,35 +548,98 @@ export function ScannerPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => barcodeUploadInputRef.current?.click()}
-            disabled={decodingBarcodeImage || lookingUp}
-            className="inline-flex items-center gap-2 rounded-md border border-zinc-300 bg-white px-3.5 py-2 text-sm font-medium text-zinc-700 transition-colors hover:bg-zinc-50 disabled:cursor-not-allowed disabled:opacity-60 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+          <div
+            role="tablist"
+            aria-label="Scan view"
+            className="inline-flex rounded-md border border-zinc-200 bg-white p-1 dark:border-zinc-800 dark:bg-zinc-900"
           >
-            {decodingBarcodeImage ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
-            ) : (
-              <ImageUp className="h-4 w-4" />
-            )}
-            <span>{decodingBarcodeImage ? 'Decoding…' : 'Upload Barcode Image'}</span>
-          </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'scan'}
+              onClick={() => setActiveTab('scan')}
+              className={[
+                'rounded-sm px-3 py-1.5 text-xs font-medium transition-colors',
+                activeTab === 'scan'
+                  ? 'bg-emerald-600 text-white'
+                  : 'text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100',
+              ].join(' ')}
+            >
+              Scan
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'library'}
+              onClick={() => {
+                setCameraOpen(false);
+                setLabelCameraOpen(false);
+                setActiveTab('library');
+              }}
+              className={[
+                'inline-flex items-center gap-1.5 rounded-sm px-3 py-1.5 text-xs font-medium transition-colors',
+                activeTab === 'library'
+                  ? 'bg-emerald-600 text-white'
+                  : 'text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100',
+              ].join(' ')}
+            >
+              <span>My &amp; Shared Foods</span>
+              {libraryCount !== null && (
+                <span
+                  className={[
+                    'rounded-full px-1.5 py-px text-[10px] tabular-nums',
+                    activeTab === 'library'
+                      ? 'bg-white/20 text-white'
+                      : 'bg-zinc-100 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300',
+                  ].join(' ')}
+                >
+                  {libraryCount}
+                </span>
+              )}
+            </button>
+          </div>
 
-          <button
-            type="button"
-            onClick={() => setCameraOpen((prev) => !prev)}
-            className={[
-              'inline-flex items-center gap-2 rounded-md border px-3.5 py-2 text-sm font-medium transition-colors',
-              cameraOpen
-                ? 'border-zinc-300 bg-white text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800'
-                : 'border-emerald-600 bg-emerald-600 text-white hover:bg-emerald-700',
-            ].join(' ')}
-          >
-            {cameraOpen ? <CameraOff className="h-4 w-4" /> : <Camera className="h-4 w-4" />}
-            <span>{cameraOpen ? 'Close Camera' : 'Open Camera'}</span>
-          </button>
+          {activeTab === 'scan' && (
+            <>
+              <button
+                type="button"
+                onClick={() => barcodeUploadInputRef.current?.click()}
+                disabled={decodingBarcodeImage || lookingUp}
+                className="inline-flex items-center gap-2 rounded-md border border-zinc-300 bg-white px-3.5 py-2 text-sm font-medium text-zinc-700 transition-colors hover:bg-zinc-50 disabled:cursor-not-allowed disabled:opacity-60 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+              >
+                {decodingBarcodeImage ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <ImageUp className="h-4 w-4" />
+                )}
+                <span>{decodingBarcodeImage ? 'Decoding…' : 'Upload Barcode Image'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setCameraOpen((prev) => !prev)}
+                className={[
+                  'inline-flex items-center gap-2 rounded-md border px-3.5 py-2 text-sm font-medium transition-colors',
+                  cameraOpen
+                    ? 'border-zinc-300 bg-white text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800'
+                    : 'border-emerald-600 bg-emerald-600 text-white hover:bg-emerald-700',
+                ].join(' ')}
+              >
+                {cameraOpen ? <CameraOff className="h-4 w-4" /> : <Camera className="h-4 w-4" />}
+                <span>{cameraOpen ? 'Close Camera' : 'Open Camera'}</span>
+              </button>
+            </>
+          )}
         </div>
       </div>
+
+      {activeTab === 'library' ? (
+        <FoodLibraryPanel
+          onInspectFood={(foodId) => void handleInspectLibraryFood(foodId)}
+          onEditFood={(foodId) => void handleEditLibraryFood(foodId)}
+        />
+      ) : (
+        <>
 
       {/* Hidden barcode image upload input (no capture attribute) */}
       <input
@@ -1060,6 +1185,8 @@ export function ScannerPage() {
             labelUploadInputRef.current?.click();
           }}
         />
+      )}
+        </>
       )}
     </div>
   );

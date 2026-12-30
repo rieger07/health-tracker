@@ -69,6 +69,8 @@ class FoodSummary(BaseModel):
     fiber_g: float | None = None
     sugar_g: float | None = None
     sodium_mg: float | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
 
 
 class FoodDetail(FoodSummary):
@@ -143,3 +145,20 @@ class UsdaImportStatus(BaseModel):
     total_usda_foods: int = 0
     started_at: datetime | None = None
     finished_at: datetime | None = None
+
+
+FoodLibraryScope = Literal["all", "mine", "shared", "scanned"]
+FoodLibrarySort = Literal["updated", "created", "name"]
+
+
+class FoodLibraryCounts(BaseModel):
+    all: int
+    mine: int
+    shared: int
+    scanned: int
+
+
+class FoodLibraryOut(BaseModel):
+    items: list[FoodSummary] = Field(default_factory=list)
+    total: int
+    counts: FoodLibraryCounts

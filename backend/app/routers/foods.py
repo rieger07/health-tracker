@@ -4,7 +4,7 @@ import re
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from sqlalchemy import desc, func, or_, select, text
+from sqlalchemy import and_, desc, func, or_, select, text
 from sqlalchemy.orm import Session, selectinload
 
 from app.database import delete_food_fts, get_db, sync_food_fts
@@ -15,6 +15,10 @@ from app.models.user import User
 from app.schemas.foods import (
     FoodCreateInput,
     FoodDetail,
+    FoodLibraryCounts,
+    FoodLibraryOut,
+    FoodLibraryScope,
+    FoodLibrarySort,
     FoodPortionIn,
     FoodSource,
     FoodSummary,
@@ -544,6 +548,122 @@ def list_foods(
     db: Session = Depends(get_db),
 ) -> list[FoodSummary]:
     return _search_foods_impl(db, current_user, q, source, source_group, limit, offset)
+
+
+@router.get("/library", response_model=FoodLibraryOut)
+def get_food_library(
+    scope: FoodLibraryScope = Query(default="all"),
+    q: str = Query(default=""),
+    sort: FoodLibrarySort = Query(default="updated"),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> FoodLibraryOut:
+    shared_owner_ids = get_shared_owner_ids(db, current_user.id)
+    user_sources = ("custom", "gemini_label")
+
+    mine_cond = and_(
+        Food.owner_user_id == current_user.id,
+        Food.source.in_(user_sources),
+    )
+    shared_cond = (
+        and_(
+            Food.owner_user_id.in_(shared_owner_ids),
+            Food.source.in_(user_sources),
+        )
+        if shared_owner_ids
+        else None
+    )
+    visible_gemini_owner = (
+        or_(
+            Food.owner_user_id == current_user.id,
+            Food.owner_user_id.in_(shared_owner_ids),
+        )
+        if shared_owner_ids
+        else (Food.owner_user_id == current_user.id)
+    )
+    scanned_cond = or_(
+        Food.source == "open_food_facts",
+        and_(Food.source == "gemini_label", visible_gemini_owner),
+    )
+    all_parts = [mine_cond, Food.source == "open_food_facts"]
+    if shared_cond is not None:
+        all_parts.append(shared_cond)
+    all_cond = or_(*all_parts)
+
+    def _count_for(cond) -> int:
+        if cond is None:
+            return 0
+        return int(
+            db.scalar(
+                select(func.count(Food.id)).where(
+                    Food.is_archived.is_(False),
+                    cond,
+                )
+            )
+            or 0
+        )
+
+    counts = FoodLibraryCounts(
+        all=_count_for(all_cond),
+        mine=_count_for(mine_cond),
+        shared=_count_for(shared_cond),
+        scanned=_count_for(scanned_cond),
+    )
+
+    if scope == "mine":
+        active_cond = mine_cond
+    elif scope == "shared":
+        active_cond = shared_cond
+    elif scope == "scanned":
+        active_cond = scanned_cond
+    else:
+        active_cond = all_cond
+
+    if active_cond is None:
+        return FoodLibraryOut(items=[], total=0, counts=counts)
+
+    filters = [Food.is_archived.is_(False), active_cond]
+    cleaned_q = q.strip()
+    if cleaned_q:
+        pattern = f"%{cleaned_q}%"
+        filters.append(
+            or_(
+                Food.name.ilike(pattern),
+                Food.brand.ilike(pattern),
+                Food.category.ilike(pattern),
+                Food.barcode.ilike(pattern),
+            )
+        )
+
+    total = int(
+        db.scalar(select(func.count(Food.id)).where(*filters)) or 0
+    )
+
+    if sort == "created":
+        order_by = (Food.created_at.desc(), Food.id.desc())
+    elif sort == "name":
+        order_by = (func.lower(Food.name).asc(), Food.id.asc())
+    else:
+        order_by = (Food.updated_at.desc(), Food.id.desc())
+
+    rows = list(
+        db.scalars(
+            select(Food)
+            .where(*filters)
+            .order_by(*order_by)
+            .offset(offset)
+            .limit(limit)
+        ).all()
+    )
+    items = _build_food_summaries(
+        db,
+        rows,
+        current_user.id,
+        shared_owner_ids=shared_owner_ids,
+    )
+    return FoodLibraryOut(items=items, total=total, counts=counts)
 
 
 @router.get("/{food_id}", response_model=FoodDetail)

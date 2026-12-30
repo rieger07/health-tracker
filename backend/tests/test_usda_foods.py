@@ -1276,3 +1276,173 @@ def test_portion_ids_preserved_on_usda_reimport_and_food_update(
     remaining = clear_pkg_res.json()["portions"]
     assert len(remaining) == 1
     assert remaining[0]["id"] == orig_default_id
+
+
+def test_food_library_scopes_shared_search_sort_and_excludes_usda_recipes(
+    db_session: Session,
+    auth_client,
+) -> None:
+    # Seed starter USDA foods (must NEVER appear in library)
+    seed_starter_foods(db_session)
+
+    # Insert a global Open Food Facts scan
+    off_food = Food(
+        owner_user_id=None,
+        source="open_food_facts",
+        name="Sparkling Lime Water",
+        brand="BubblyCo",
+        category="Beverages",
+        barcode="012345678905",
+        basis_unit="serving",
+        basis_amount=1,
+        calories_kcal=0,
+        protein_g=0,
+        carbs_g=0,
+        fat_g=0,
+        created_at=datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc),
+        updated_at=datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc),
+    )
+    db_session.add(off_food)
+    db_session.commit()
+
+    # Register Alice (User A)
+    client: TestClient = auth_client(email="alice_lib@example.com", display_name="Alice")
+    alice = db_session.scalar(select(User).where(User.email == "alice_lib@example.com"))
+    assert alice is not None
+
+    # Create Alice's custom, gemini_label, archived, and recipe foods
+    a_custom = client.post(
+        "/api/foods",
+        json={
+            "name": "Zebra Almond Butter",
+            "brand": "AliceKitchen",
+            "category": "Spreads",
+            "source": "custom",
+            "calories_kcal": 190,
+            "protein_g": 7,
+            "carbs_g": 6,
+            "fat_g": 17,
+        },
+    ).json()
+    a_label = client.post(
+        "/api/foods",
+        json={
+            "name": "Alpha Keto Bar",
+            "brand": "CrunchLab",
+            "barcode": "099887766554",
+            "source": "gemini_label",
+            "calories_kcal": 200,
+            "protein_g": 15,
+            "carbs_g": 20,
+            "fat_g": 9,
+        },
+    ).json()
+    a_archived = client.post(
+        "/api/foods",
+        json={
+            "name": "Archived Ghost Food",
+            "source": "custom",
+            "calories_kcal": 50,
+            "protein_g": 1,
+            "carbs_g": 5,
+            "fat_g": 1,
+        },
+    ).json()
+    assert client.delete(f"/api/foods/{a_archived['id']}").status_code == 204
+
+    a_recipe = Food(
+        owner_user_id=alice.id,
+        source="recipe",
+        name="Alice Secret Chili",
+        basis_unit="serving",
+        basis_amount=1,
+        calories_kcal=350,
+        protein_g=28,
+        carbs_g=30,
+        fat_g=10,
+    )
+    db_session.add(a_recipe)
+    db_session.commit()
+
+    # Set deterministic timestamps for sort testing
+    db_session.get(Food, a_custom["id"]).created_at = datetime(2026, 12, 2, 10, 0, tzinfo=timezone.utc)
+    db_session.get(Food, a_custom["id"]).updated_at = datetime(2026, 12, 5, 10, 0, tzinfo=timezone.utc)
+    db_session.get(Food, a_label["id"]).created_at = datetime(2026, 12, 4, 10, 0, tzinfo=timezone.utc)
+    db_session.get(Food, a_label["id"]).updated_at = datetime(2026, 12, 4, 10, 0, tzinfo=timezone.utc)
+    db_session.commit()
+
+    # Register Bob (User B) and Charlie (User C)
+    bob_id = client.post(
+        "/api/auth/register",
+        json={"email": "bob_lib@example.com", "display_name": "Bob", "password": "strongpassword123"},
+    ).json()["id"]
+    client.post(
+        "/api/auth/register",
+        json={"email": "charlie_lib@example.com", "display_name": "Charlie", "password": "strongpassword123"},
+    )
+
+    # Alice shares ONLY with Bob
+    client.post(
+        "/api/auth/login",
+        json={"email": "alice_lib@example.com", "password": "strongpassword123"},
+    )
+    assert client.put(f"/api/sharing/{bob_id}", json={"enabled": True}).status_code == 200
+
+    # --- As Alice ---
+    lib_all = client.get("/api/foods/library", params={"scope": "all"}).json()
+    assert lib_all["counts"] == {"all": 3, "mine": 2, "shared": 0, "scanned": 2}
+    assert lib_all["total"] == 3
+    all_names = [i["name"] for i in lib_all["items"]]
+    assert all_names == ["Zebra Almond Butter", "Alpha Keto Bar", "Sparkling Lime Water"]
+    assert all(i["source"] in ("custom", "gemini_label", "open_food_facts") for i in lib_all["items"])
+    assert all(i["created_at"] is not None and i["updated_at"] is not None for i in lib_all["items"])
+
+    # Sort tests on Alice's "mine"
+    mine_created = client.get("/api/foods/library", params={"scope": "mine", "sort": "created"}).json()
+    assert [i["name"] for i in mine_created["items"]] == ["Alpha Keto Bar", "Zebra Almond Butter"]
+    mine_name = client.get("/api/foods/library", params={"scope": "mine", "sort": "name"}).json()
+    assert [i["name"] for i in mine_name["items"]] == ["Alpha Keto Bar", "Zebra Almond Butter"]
+    mine_updated = client.get("/api/foods/library", params={"scope": "mine", "sort": "updated"}).json()
+    assert [i["name"] for i in mine_updated["items"]] == ["Zebra Almond Butter", "Alpha Keto Bar"]
+
+    # Search by name, brand, and barcode (counts stay unfiltered by q)
+    q_name = client.get("/api/foods/library", params={"q": "zebra"}).json()
+    assert q_name["total"] == 1
+    assert q_name["items"][0]["name"] == "Zebra Almond Butter"
+    assert q_name["counts"] == {"all": 3, "mine": 2, "shared": 0, "scanned": 2}
+
+    q_brand = client.get("/api/foods/library", params={"q": "bubbly"}).json()
+    assert [i["name"] for i in q_brand["items"]] == ["Sparkling Lime Water"]
+
+    q_barcode = client.get("/api/foods/library", params={"q": "099887766554"}).json()
+    assert [i["name"] for i in q_barcode["items"]] == ["Alpha Keto Bar"]
+
+    # Pagination
+    pg1 = client.get("/api/foods/library", params={"sort": "name", "limit": 2, "offset": 0}).json()
+    pg2 = client.get("/api/foods/library", params={"sort": "name", "limit": 2, "offset": 2}).json()
+    assert pg1["total"] == 3 and len(pg1["items"]) == 2
+    assert pg2["total"] == 3 and len(pg2["items"]) == 1
+    assert {i["id"] for i in pg1["items"]}.isdisjoint({i["id"] for i in pg2["items"]})
+
+    # --- As Bob (shared viewer) ---
+    client.post(
+        "/api/auth/login",
+        json={"email": "bob_lib@example.com", "password": "strongpassword123"},
+    )
+    bob_all = client.get("/api/foods/library", params={"scope": "all"}).json()
+    assert bob_all["counts"] == {"all": 3, "mine": 0, "shared": 2, "scanned": 2}
+    bob_shared = client.get("/api/foods/library", params={"scope": "shared"}).json()
+    assert len(bob_shared["items"]) == 2
+    assert all(i["owner_name"] == "Alice" for i in bob_shared["items"])
+    bob_scanned = client.get("/api/foods/library", params={"scope": "scanned"}).json()
+    assert {i["name"] for i in bob_scanned["items"]} == {"Sparkling Lime Water", "Alpha Keto Bar"}
+
+    # --- As Charlie (NOT shared) ---
+    client.post(
+        "/api/auth/login",
+        json={"email": "charlie_lib@example.com", "password": "strongpassword123"},
+    )
+    charlie_all = client.get("/api/foods/library", params={"scope": "all"}).json()
+    assert charlie_all["counts"] == {"all": 1, "mine": 0, "shared": 0, "scanned": 1}
+    assert [i["name"] for i in charlie_all["items"]] == ["Sparkling Lime Water"]
+    assert client.get("/api/foods/library", params={"scope": "shared"}).json()["items"] == []
