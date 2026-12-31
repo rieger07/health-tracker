@@ -1,5 +1,6 @@
 from app.models.food import Food, FoodImage, FoodNutrient, FoodPortion, Nutrient
 from app.models.log import (
+    BodyMeasurementLog,
     FastingSession,
     FoodLog,
     UserSupplementStackItem,
@@ -32,6 +33,7 @@ __all__ = [
     "RecipeTag",
     "FoodLog",
     "WeightLog",
+    "BodyMeasurementLog",
     "UserSupplementStackItem",
     "FastingSession",
 ]

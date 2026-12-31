@@ -652,6 +652,8 @@ export type SexOption = 'male' | 'female' | 'unspecified';
 
 export type ActivityLevel = 'sedentary' | 'light' | 'moderate' | 'active' | 'very_active';
 
+export type BodyFatSource = 'us_navy' | 'manual';
+
 export type VisibleMetricsMap = Record<string, boolean>;
 
 export interface ComputedBodyMetrics {
@@ -667,6 +669,7 @@ export interface ComputedBodyMetrics {
   waist_to_height_ratio: number | null;
   whtr_category: string | null;
   body_fat_pct: number | null;
+  body_fat_source?: BodyFatSource | null;
   lean_mass_kg: number | null;
   protein_goal_g_per_kg: number | null;
   protein_goal_g_per_lb: number | null;
@@ -730,6 +733,54 @@ export interface BodyProfileUpdateInput {
   pace_kg_per_month?: number;
   macro_preset?: MacroPreset;
   auto_sync_goals?: boolean;
+}
+
+export interface BmiTrendPoint {
+  log_date: string;
+  weight_kg: number;
+  bmi: number;
+  avg_7d_bmi: number;
+  bmi_category: string;
+}
+
+export interface TrendSummary {
+  current: number | null;
+  start: number | null;
+  delta: number | null;
+  count: number;
+}
+
+export interface BodyMeasurementEntry {
+  id: number | null;
+  log_date: string;
+  waist_cm: number | null;
+  neck_cm: number | null;
+  hip_cm: number | null;
+  body_fat_pct: number | null;
+  body_fat_source: BodyFatSource | null;
+  waist_to_height_ratio: number | null;
+  lean_mass_kg: number | null;
+  note: string | null;
+}
+
+export interface BodyMeasurementCreateInput {
+  log_date: string;
+  waist_cm?: number | null;
+  neck_cm?: number | null;
+  hip_cm?: number | null;
+  body_fat_pct?: number | null;
+  note?: string | null;
+}
+
+export interface BodyTrendsOut {
+  days: number;
+  height_cm: number | null;
+  goal_bmi: number | null;
+  bmi_points: BmiTrendPoint[];
+  bmi_summary: TrendSummary;
+  body_fat_points: BodyMeasurementEntry[];
+  body_fat_summary: TrendSummary;
+  latest_measurement: BodyMeasurementEntry | null;
 }
 
 export interface SupplementStackItemInput {

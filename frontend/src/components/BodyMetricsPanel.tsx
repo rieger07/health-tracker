@@ -316,7 +316,9 @@ export function BodyMetricsPanel({ profile, unitSystem, onCustomize }: BodyMetri
           {enabledKeys.includes('body_fat') && (
             <div className="rounded-md border border-zinc-200 bg-zinc-50 p-3 dark:border-zinc-800 dark:bg-zinc-950">
               <p className="text-[11px] font-medium uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
-                Est. Body Fat % (US Navy)
+                {computed?.body_fat_source === 'manual'
+                  ? 'Body Fat % (Manual)'
+                  : 'Est. Body Fat % (US Navy)'}
               </p>
               {computed?.body_fat_pct !== null && computed?.body_fat_pct !== undefined ? (
                 <>

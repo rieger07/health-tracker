@@ -455,6 +455,7 @@ export function SettingsPage() {
     Promise.all([
       queryClient.invalidateQueries({ queryKey: ['goals'] }),
       queryClient.invalidateQueries({ queryKey: ['body-profile'] }),
+      queryClient.invalidateQueries({ queryKey: ['body-trends'] }),
       queryClient.invalidateQueries({ queryKey: ['diary'] }),
       queryClient.invalidateQueries({ queryKey: ['logs-summary'] }),
       queryClient.invalidateQueries({ queryKey: ['nutrition-stats'] }),

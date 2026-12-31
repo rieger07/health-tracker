@@ -172,3 +172,52 @@ class FastingSession(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow
     )
+
+
+class BodyMeasurementLog(Base):
+    __tablename__ = "body_measurement_logs"
+    __table_args__ = (
+        UniqueConstraint(
+            "user_id",
+            "log_date",
+            name="uq_body_measurement_logs_user_id_log_date",
+        ),
+        Index("ix_body_measurement_logs_user_id_log_date", "user_id", "log_date"),
+        CheckConstraint(
+            "waist_cm IS NULL OR (waist_cm >= 30 AND waist_cm <= 300)",
+            name="ck_body_measurement_logs_waist_cm",
+        ),
+        CheckConstraint(
+            "neck_cm IS NULL OR (neck_cm >= 15 AND neck_cm <= 100)",
+            name="ck_body_measurement_logs_neck_cm",
+        ),
+        CheckConstraint(
+            "hip_cm IS NULL OR (hip_cm >= 40 AND hip_cm <= 300)",
+            name="ck_body_measurement_logs_hip_cm",
+        ),
+        CheckConstraint(
+            "body_fat_pct IS NULL OR (body_fat_pct >= 3 AND body_fat_pct <= 65)",
+            name="ck_body_measurement_logs_body_fat_pct",
+        ),
+        CheckConstraint(
+            "body_fat_source IS NULL OR body_fat_source IN ('us_navy', 'manual')",
+            name="ck_body_measurement_logs_body_fat_source",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    log_date: Mapped[date] = mapped_column(Date, nullable=False)
+    waist_cm: Mapped[float | None] = mapped_column(Float, nullable=True)
+    neck_cm: Mapped[float | None] = mapped_column(Float, nullable=True)
+    hip_cm: Mapped[float | None] = mapped_column(Float, nullable=True)
+    body_fat_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    body_fat_source: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )

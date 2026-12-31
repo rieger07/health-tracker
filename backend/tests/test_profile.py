@@ -545,3 +545,236 @@ def test_alembic_0006_user_goal_plan_round_trip(tmp_path: Path) -> None:
         assert "user_goal_plan" in inspect(engine).get_table_names()
     finally:
         engine.dispose()
+
+
+def test_body_trends_bmi_and_measurements_crud(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    from datetime import timedelta
+    from app.models.log import BodyMeasurementLog
+    from app.services.profile import compute_us_navy_body_fat_pct
+
+    assert client.get("/api/profile/body-trends").status_code == 401
+    assert (
+        client.post(
+            "/api/profile/measurements",
+            json={"log_date": date.today().isoformat(), "waist_cm": 90.0},
+        ).status_code
+        == 401
+    )
+
+    alice = _register(client, "trends_alice@example.com", "Alice Trends")
+    today = date.today()
+    d_old = today - timedelta(days=10)
+    d_mid = today - timedelta(days=5)
+
+    for log_date, weight_kg in ((d_old, 90.0), (d_mid, 88.0), (today, 86.0)):
+        db_session.add(
+            WeightLog(user_id=alice["id"], log_date=log_date, weight_kg=weight_kg)
+        )
+    db_session.commit()
+
+    # Set height & goal weight only -> BMI trend works, no body fat points yet
+    prof_resp = client.put(
+        "/api/profile/body",
+        json={
+            "height_cm": 180.0,
+            "sex": "male",
+            "goal_weight_kg": 78.0,
+        },
+    )
+    assert prof_resp.status_code == 200, prof_resp.text
+
+    trends_initial = client.get("/api/profile/body-trends?days=30")
+    assert trends_initial.status_code == 200, trends_initial.text
+    ti = trends_initial.json()
+    assert ti["height_cm"] == 180.0
+    assert ti["goal_bmi"] == round(78.0 / (1.8 ** 2), 1)
+    assert len(ti["bmi_points"]) == 3
+    assert ti["bmi_points"][0]["bmi"] == round(90.0 / (1.8 ** 2), 1)
+    assert ti["bmi_points"][1]["avg_7d_bmi"] == round(89.0 / (1.8 ** 2), 1)
+    assert ti["bmi_points"][2]["avg_7d_bmi"] == round(87.0 / (1.8 ** 2), 1)
+    assert ti["bmi_summary"]["start"] == ti["bmi_points"][0]["avg_7d_bmi"]
+    assert ti["bmi_summary"]["current"] == ti["bmi_points"][-1]["avg_7d_bmi"]
+    assert ti["bmi_summary"]["delta"] == round(
+        ti["bmi_points"][-1]["avg_7d_bmi"] - ti["bmi_points"][0]["avg_7d_bmi"], 1
+    )
+    assert ti["bmi_summary"]["count"] == 3
+    assert ti["body_fat_points"] == []
+    assert ti["latest_measurement"] is None
+
+    # Existing UserBodyProfile tape values without BodyMeasurementLog rows yield synthetic baseline (id=None)
+    from app.models.user import UserBodyProfile
+
+    alice_profile = db_session.query(UserBodyProfile).filter_by(user_id=alice["id"]).one()
+    alice_profile.waist_cm = 94.0
+    alice_profile.neck_cm = 40.0
+    db_session.commit()
+
+    baseline_trends = client.get("/api/profile/body-trends?days=30").json()
+    assert len(baseline_trends["body_fat_points"]) == 1
+    bp = baseline_trends["body_fat_points"][0]
+    assert bp["id"] is None
+    assert bp["body_fat_source"] == "us_navy"
+    expected_baseline_bf = compute_us_navy_body_fat_pct("male", 180.0, 94.0, 40.0, None)
+    assert bp["body_fat_pct"] == expected_baseline_bf
+    assert bp["lean_mass_kg"] == round(86.0 * (1.0 - expected_baseline_bf / 100.0), 2)
+
+    # Empty measurement POST returns 400
+    bad_resp = client.post(
+        "/api/profile/measurements",
+        json={"log_date": today.isoformat()},
+    )
+    assert bad_resp.status_code == 400
+
+    # Log historical measurement (partial waist-only carries forward neck_cm from profile)
+    m1_resp = client.post(
+        "/api/profile/measurements",
+        json={
+            "log_date": d_old.isoformat(),
+            "waist_cm": 96.0,
+            "note": "Start",
+        },
+    )
+    assert m1_resp.status_code == 200, m1_resp.text
+    m1 = m1_resp.json()
+    assert m1["id"] is not None
+    assert m1["neck_cm"] == 40.0
+    assert m1["body_fat_source"] == "us_navy"
+    expected_m1_bf = compute_us_navy_body_fat_pct("male", 180.0, 96.0, 40.0, None)
+    assert m1["body_fat_pct"] == expected_m1_bf
+    assert m1["lean_mass_kg"] == round(90.0 * (1.0 - expected_m1_bf / 100.0), 2)
+
+    # Log newer measurement with waist update -> syncs to UserBodyProfile
+    m2_resp = client.post(
+        "/api/profile/measurements",
+        json={
+            "log_date": d_mid.isoformat(),
+            "waist_cm": 92.0,
+            "neck_cm": 39.5,
+        },
+    )
+    assert m2_resp.status_code == 200, m2_resp.text
+    m2 = m2_resp.json()
+    prof_after_m2 = client.get("/api/profile/body").json()
+    assert prof_after_m2["waist_cm"] == 92.0
+    assert prof_after_m2["neck_cm"] == 39.5
+
+    # Log manual BF% override on today -> updates computed body_fat_source='manual'
+    m3_resp = client.post(
+        "/api/profile/measurements",
+        json={
+            "log_date": today.isoformat(),
+            "body_fat_pct": 19.4,
+            "note": "DEXA scan",
+        },
+    )
+    assert m3_resp.status_code == 200, m3_resp.text
+    m3 = m3_resp.json()
+    assert m3["body_fat_pct"] == 19.4
+    assert m3["body_fat_source"] == "manual"
+    assert m3["lean_mass_kg"] == round(86.0 * (1.0 - 19.4 / 100.0), 2)
+
+    prof_after_manual = client.get("/api/profile/body").json()
+    assert prof_after_manual["computed"]["body_fat_pct"] == 19.4
+    assert prof_after_manual["computed"]["body_fat_source"] == "manual"
+
+    trends_after = client.get("/api/profile/body-trends?days=30").json()
+    assert len(trends_after["body_fat_points"]) == 3
+    assert trends_after["body_fat_summary"]["start"] == m1["body_fat_pct"]
+    assert trends_after["body_fat_summary"]["current"] == 19.4
+    assert trends_after["body_fat_summary"]["delta"] == round(19.4 - m1["body_fat_pct"], 1)
+    assert trends_after["body_fat_summary"]["count"] == 3
+
+    # Toggling visible_metrics does NOT touch body_measurement_logs
+    count_before_toggle = (
+        db_session.query(BodyMeasurementLog).filter_by(user_id=alice["id"]).count()
+    )
+    assert client.put("/api/profile/body", json={"visible_metrics": {"bmi": False}}).status_code == 200
+    assert (
+        db_session.query(BodyMeasurementLog).filter_by(user_id=alice["id"]).count()
+        == count_before_toggle
+    )
+
+    # PUT /api/profile/body with tape change upserts today's BodyMeasurementLog
+    put_tape = client.put("/api/profile/body", json={"waist_cm": 90.0})
+    assert put_tape.status_code == 200
+    assert put_tape.json()["computed"]["body_fat_source"] == "us_navy"
+
+    # Bob cannot delete Alice's measurement
+    _register(client, "trends_bob@example.com", "Bob Trends")
+    assert client.delete(f"/api/profile/measurements/{m2['id']}").status_code == 404
+
+    # Alice deletes today's entry (updated from m3) -> profile rolls back to m2's tape values
+    _login(client, "trends_alice@example.com")
+    assert client.delete(f"/api/profile/measurements/{m3['id']}").status_code == 204
+    prof_after_del = client.get("/api/profile/body").json()
+    assert prof_after_del["waist_cm"] == 92.0
+    assert prof_after_del["neck_cm"] == 39.5
+
+
+def test_alembic_0009_body_measurement_logs_round_trip(tmp_path: Path) -> None:
+    db_path = tmp_path / "alembic_0009.db"
+    backend_dir = Path(__file__).resolve().parents[1]
+    alembic_cfg = Config(str(backend_dir / "alembic.ini"))
+    alembic_cfg.set_main_option("script_location", str(backend_dir / "alembic"))
+    alembic_cfg.set_main_option("sqlalchemy.url", f"sqlite:///{db_path.as_posix()}")
+
+    command.upgrade(alembic_cfg, "0008_fasting_sessions")
+    engine = create_engine_for_path(db_path)
+    try:
+        assert "body_measurement_logs" not in inspect(engine).get_table_names()
+
+        command.upgrade(alembic_cfg, "0009_body_measurement_logs")
+        assert "body_measurement_logs" in inspect(engine).get_table_names()
+        indexes = {
+            idx["name"]
+            for idx in inspect(engine).get_indexes("body_measurement_logs")
+        }
+        assert "ix_body_measurement_logs_user_id_log_date" in indexes
+
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO users (email, display_name, password_hash, is_admin, unit_system, created_at) "
+                    "VALUES ('bm@example.com', 'BM', 'hash', 0, 'imperial', '2026-01-01T00:00:00Z')"
+                )
+            )
+            uid = conn.execute(text("SELECT id FROM users")).scalar_one()
+
+            # Invalid body_fat_source fails check constraint
+            try:
+                conn.execute(
+                    text(
+                        "INSERT INTO body_measurement_logs (user_id, log_date, body_fat_source, created_at) "
+                        "VALUES (:uid, '2026-01-01', 'invalid', '2026-01-01T00:00:00Z')"
+                    ),
+                    {"uid": uid},
+                )
+            except Exception:
+                pass
+            else:
+                raise AssertionError("body_fat_source check constraint did not fire")
+
+            # Invalid body_fat_pct fails check constraint
+            try:
+                conn.execute(
+                    text(
+                        "INSERT INTO body_measurement_logs (user_id, log_date, body_fat_pct, created_at) "
+                        "VALUES (:uid, '2026-01-02', 99.0, '2026-01-01T00:00:00Z')"
+                    ),
+                    {"uid": uid},
+                )
+            except Exception:
+                pass
+            else:
+                raise AssertionError("body_fat_pct check constraint did not fire")
+
+        command.downgrade(alembic_cfg, "0008_fasting_sessions")
+        assert "body_measurement_logs" not in inspect(engine).get_table_names()
+
+        command.upgrade(alembic_cfg, "0009_body_measurement_logs")
+        assert "body_measurement_logs" in inspect(engine).get_table_names()
+    finally:
+        engine.dispose()

@@ -9,6 +9,7 @@ SexOption = Literal["male", "female", "unspecified"]
 ActivityLevel = Literal["sedentary", "light", "moderate", "active", "very_active"]
 GoalType = Literal["lose", "maintain", "gain"]
 MacroPreset = Literal["balanced", "high_protein", "low_carb", "custom"]
+BodyFatSource = Literal["us_navy", "manual"]
 
 DEFAULT_VISIBLE_METRICS: dict[str, bool] = {
     "bmi": True,
@@ -58,6 +59,7 @@ class ComputedBodyMetrics(BaseModel):
     waist_to_height_ratio: float | None = None
     whtr_category: str | None = None
     body_fat_pct: float | None = None
+    body_fat_source: BodyFatSource | None = None
     lean_mass_kg: float | None = None
     protein_goal_g_per_kg: float | None = None
     protein_goal_g_per_lb: float | None = None
@@ -101,3 +103,51 @@ class BodyProfileOut(BaseModel):
     updated_at: datetime
     computed: ComputedBodyMetrics
     goal_plan: GoalPlanOut
+
+
+class BodyMeasurementCreateIn(BaseModel):
+    log_date: date
+    waist_cm: float | None = Field(default=None, ge=30, le=300)
+    neck_cm: float | None = Field(default=None, ge=15, le=100)
+    hip_cm: float | None = Field(default=None, ge=40, le=300)
+    body_fat_pct: float | None = Field(default=None, ge=3, le=65)
+    note: str | None = None
+
+
+class BodyMeasurementOut(BaseModel):
+    id: int | None = None
+    log_date: date
+    waist_cm: float | None = None
+    neck_cm: float | None = None
+    hip_cm: float | None = None
+    body_fat_pct: float | None = None
+    body_fat_source: BodyFatSource | None = None
+    waist_to_height_ratio: float | None = None
+    lean_mass_kg: float | None = None
+    note: str | None = None
+
+
+class BmiTrendPoint(BaseModel):
+    log_date: date
+    weight_kg: float
+    bmi: float
+    avg_7d_bmi: float
+    bmi_category: str
+
+
+class TrendSummaryOut(BaseModel):
+    current: float | None = None
+    start: float | None = None
+    delta: float | None = None
+    count: int = 0
+
+
+class BodyTrendsOut(BaseModel):
+    days: int
+    height_cm: float | None = None
+    goal_bmi: float | None = None
+    bmi_points: list[BmiTrendPoint]
+    bmi_summary: TrendSummaryOut
+    body_fat_points: list[BodyMeasurementOut]
+    body_fat_summary: TrendSummaryOut
+    latest_measurement: BodyMeasurementOut | None = None

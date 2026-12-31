@@ -3,8 +3,11 @@ import type {
   AiMealSuggestionsRequest,
   AppConfig,
   BarcodeLookupResult,
+  BodyMeasurementCreateInput,
+  BodyMeasurementEntry,
   BodyProfileOut,
   BodyProfileUpdateInput,
+  BodyTrendsOut,
   ChangePasswordInput,
   DailyDiaryOut,
   DailySuggestionsOut,
@@ -417,6 +420,25 @@ export function updateBodyProfile(input: BodyProfileUpdateInput): Promise<BodyPr
 export function applyRecommendedGoals(): Promise<UserGoals> {
   return apiFetch<UserGoals>('/api/profile/body/apply-goals', {
     method: 'POST',
+  });
+}
+
+export function fetchBodyTrends(days = 30): Promise<BodyTrendsOut> {
+  return apiFetch<BodyTrendsOut>(`/api/profile/body-trends${buildQuery({ days })}`);
+}
+
+export function createBodyMeasurement(
+  input: BodyMeasurementCreateInput,
+): Promise<BodyMeasurementEntry> {
+  return apiFetch<BodyMeasurementEntry>('/api/profile/measurements', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export function deleteBodyMeasurement(measurementId: number): Promise<void> {
+  return apiFetch<void>(`/api/profile/measurements/${measurementId}`, {
+    method: 'DELETE',
   });
 }
 

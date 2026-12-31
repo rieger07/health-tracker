@@ -29,11 +29,13 @@ import {
   deleteFast,
   deleteWeightEntry,
   fetchBodyProfile,
+  fetchBodyTrends,
   fetchFastingSummary,
   fetchWeightHistory,
   updateBodyProfile,
 } from '../api/client';
 import type { BodyProfileOut } from '../api/types';
+import { BodyCompositionTrendsCard } from '../components/BodyCompositionTrendsCard';
 import { BodyMetricsPanel } from '../components/BodyMetricsPanel';
 import { KpiTrendsPanel } from '../components/KpiTrendsPanel';
 import { WeightPredictionCard } from '../components/WeightPredictionCard';
@@ -163,6 +165,12 @@ export function ProgressPage() {
     enabled: activeTab === 'weight',
   });
 
+  const bodyTrendsQuery = useQuery({
+    queryKey: ['body-trends', days],
+    queryFn: () => fetchBodyTrends(days),
+    enabled: activeTab === 'weight',
+  });
+
   const fastingEnabled = visibleMetrics?.fasting !== false;
   const fastingQuery = useQuery({
     queryKey: ['fasting', days],
@@ -183,6 +191,7 @@ export function ProgressPage() {
   const invalidateAfterWeightChange = () =>
     Promise.all([
       queryClient.invalidateQueries({ queryKey: ['weight-history'] }),
+      queryClient.invalidateQueries({ queryKey: ['body-trends'] }),
       queryClient.invalidateQueries({ queryKey: ['body-profile'] }),
       queryClient.invalidateQueries({ queryKey: ['goals'] }),
       queryClient.invalidateQueries({ queryKey: ['diary'] }),
@@ -912,6 +921,25 @@ export function ProgressPage() {
               </ResponsiveContainer>
             )}
           </div>
+
+          {/* Body Composition Trends (BMI & Body Fat %) */}
+          <BodyCompositionTrendsCard
+            trends={bodyTrendsQuery.data}
+            isLoading={bodyTrendsQuery.isPending}
+            days={days}
+            profile={bodyProfile}
+            unitSystem={unitSystem}
+            showBmi={visibleMetrics?.bmi !== false}
+            showBodyFat={visibleMetrics?.body_fat !== false}
+            showGoalWeight={visibleMetrics?.goal_weight !== false}
+            onMeasurementChanged={() => {
+              void Promise.all([
+                queryClient.invalidateQueries({ queryKey: ['body-trends'] }),
+                queryClient.invalidateQueries({ queryKey: ['body-profile'] }),
+                queryClient.invalidateQueries({ queryKey: ['weight-history'] }),
+              ]);
+            }}
+          />
 
           {/* Recent Weight Entries */}
           <div className="rounded-lg border border-zinc-200 bg-white shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
